@@ -11,8 +11,9 @@ the release.
 modes (wavtool, otogen, LLSM data-pack synthesis) can be delegated to a
 companion C core executable `moresampler-c.exe` if one is placed next to it or
 pointed to by the `MORESAMPLER_CORE` environment variable. That companion is
-optional and is not bundled in the moresampler-rs release; build it from the C
-sources in the repository if you need those modes.
+optional and is not bundled in the moresampler-rs release or this repository
+(there is no C source tree here); supply your own `moresampler-c.exe` if you
+need those modes.
 
 ## Installation layout
 
@@ -184,13 +185,11 @@ cd rust-resampler
 cargo test            # 25 unit tests (parser, FFT, flags, OLA, energy direction, ...)
 cargo build --release # target\release\moresampler-rs.exe
 .\target\release\moresampler-rs.exe --selftest
-
-# Optional companion C core (not part of the moresampler-rs release;
-# requires GCC/MinGW and CMake; build from the repository root)
-cmake -S .. -B ..\build64 -G "MinGW Makefiles" -DMORESAMPLER_ARCH=64 -DCMAKE_BUILD_TYPE=Release
-cmake --build ..\build64 --parallel
-# -> ..\build64\moresampler.exe  (copy next to moresampler-rs.exe as moresampler-c.exe if needed)
 ```
+
+This repository and release contain only the Rust resampler and its
+documentation. The optional companion C core (`moresampler-c.exe`) is not
+included, and there is no C source or CMake build here.
 
 ## Rust source layout
 
@@ -203,7 +202,6 @@ cmake --build ..\build64 --parallel
 | `src/audio.rs` | WAV/AIFF reading and writing, cubic interpolation, sinc resampling |
 | `src/dsp.rs` | YIN F0 analysis, time mapping, TD-PSOLA, formant/gender warp, gain/normalisation |
 | `src/effects.rs` | FFT/STFT, biquads, flag effects (`Mt`, `Mo`, `Mr`, `ME`, `Mm`, `Mb`, `MC`, `Md`, `b`, `A`, `Ms`, `MG`, `MD`, `B`, `H`), OLA growl/distortion |
-| `tools/compare.py` | Direct comparison helper for the original `moresampler.exe` (Python + numpy) |
 
 ## Comparison results
 
@@ -248,8 +246,9 @@ cmake --build ..\build64 --parallel
 - The Rust engine is **not** a bit-for-bit clone of the original LLSM engine;
   it is equivalent in pitch curves and perceived sound and does not promise
   sample-identical output. For sample-exact results and every
-  `moreconfig.txt`/flag detail of the original, build and select the C core
-  `moresampler-c.exe` (optional, not bundled in the moresampler-rs release).
+  `moreconfig.txt`/flag detail of the original, use an optional separately
+  supplied C core `moresampler-c.exe` (not included in this repository or
+  release).
 - `Md` only changes output when the source has an unvoiced component
   (consonants/noise); for a purely voiced vowel it is nearly a no-op, as in the
   C core.
@@ -262,4 +261,5 @@ cmake --build ..\build64 --parallel
 - The `nul` resampler mode writes no file (analysis only).
 - Otogen without arguments remains interactive like the original; use the
   command-line options above for automation.
-- No C++ component is included (only the helper Python tool `tools/compare.py`).
+- No C/C++ source or binary component is included in this repository; the
+  crate is pure Rust.

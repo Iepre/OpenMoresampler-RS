@@ -31,8 +31,9 @@ guaranteed to match Moresampler 0.8.4 exactly.
 - Mode dispatcher compatible with the original `detect_mode`: resampler calls
   run natively in Rust; wavtool, otogen, and LLSM data-pack synthesis are
   delegated to an optional companion C core executable (`moresampler-c.exe` or
-  the `MORESAMPLER_CORE` environment variable) when available. The companion is
-  not included in the moresampler-rs release.
+  the `MORESAMPLER_CORE` environment variable) when one is supplied separately.
+  The companion, its C source, and its build are not part of this repository or
+  the moresampler-rs release.
 - Non-interactive otogen CLI options when a companion C core is used
   (`--format`, `--yes`, `--overwrite/--update`, `--vcv/--no-vcv`,
   `--cvvc/--no-cvvc`, `--exclude/--no-exclude`, `--rename/--no-rename`,
@@ -85,11 +86,11 @@ moresampler-rs.exe --selftest
 | `rust-resampler/src/audio.rs` | WAV/AIFF I/O and sinc sample-rate conversion |
 | `rust-resampler/src/dsp.rs` | YIN F0 analysis, time mapping, TD-PSOLA, normalisation |
 | `rust-resampler/src/effects.rs` | FFT/STFT filter effects, breath/growl/distortion, low-pass |
-| `rust-resampler/tools/compare.py` | Optional Python comparison helper |
 | `rust-resampler/README.md` | Full English documentation |
+| `rust-resampler/moreconfig.txt` | Sample configuration file (all lines commented = defaults) |
 
-The repository root also retains the original OpenMoresampler C source tree
-for historical reference and optional companion builds.
+This repository contains only the Rust resampler crate and its documentation.
+There is no C source tree or C build in this repository or release.
 
 ## Known limitations
 
