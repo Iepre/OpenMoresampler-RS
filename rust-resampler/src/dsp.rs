@@ -1,0 +1,1099 @@
+﻿//! Core DSP: pitch tracking, UTAU-style time mapping and PSOLA synthesis.
+//!
+//! The goal is a self-contained, robust resampler that follows the observable
+//! behaviour of OpenMoresampler (timing, pitch bend, modulation, volume,
+//! UTAU-style normalisation) while using a compact time-domain PSOLA engine
+//! that preserves formants naturally.
+
+use crate::args::ResamplerArgs;
+use crate::audio::sample_cubic;
+use crate::config::Config;
+use crate::flags::Flags;
+
+const PI: f32 = std::f32::consts::PI;
+
+#[derive(Clone, Debug)]
+pub struct Analysis {
+    pub fs: u32,
+    /// Hop size in samples (frame i is centred at i*hop/fs seconds).
+    pub hop: usize,
+    /// Estimated F0 per frame in Hz, 0 = unvoiced.
+    pub f0: Vec<f32>,
+    /// F0 interpolated across unvoiced gaps and smoothed over ~0.1 s.
+    pub f0_smooth: Vec<f32>,
+}
+
+impl Analysis {
+    pub fn voiced_count(&self) -> usize {
+        self.f0.iter().filter(|&&v| v > 0.0).count()
+    }
+
+    pub fn f0_at(&self, t: f64) -> f32 {
+        if self.f0.is_empty() {
+            return 0.0;
+        }
+        let idx = (t * self.fs as f64 / self.hop as f64).round() as isize;
+        let idx = idx.clamp(0, self.f0.len() as isize - 1) as usize;
+        self.f0[idx]
+    }
+
+    pub fn f0_smooth_at(&self, t: f64) -> f32 {
+        let n = self.f0_smooth.len();
+        if n == 0 {
+            return 0.0;
+        }
+        let pos = t * self.fs as f64 / self.hop as f64;
+        if pos <= 0.0 {
+            return self.f0_smooth[0];
+        }
+        if pos >= (n - 1) as f64 {
+            return self.f0_smooth[n - 1];
+        }
+        let i = pos.floor() as usize;
+        let frac = (pos - i as f64) as f32;
+        self.f0_smooth[i] * (1.0 - frac) + self.f0_smooth[i + 1] * frac
+    }
+}
+
+/// Estimate the F0 contour of a mono signal using a YIN-style difference
+/// function on a decimated (~11 kHz) copy of the signal.
+pub fn analyze(x: &[f32], fs: u32, fmin: f32, fmax: f32) -> Analysis {
+    let hop = {
+        let target = fs as f32 * 0.005;
+        let mut h = 2usize;
+        while (h as f32) < target {
+            h <<= 1;
+        }
+        h
+    };
+    let nframes = if x.is_empty() { 0 } else { x.len() / hop + 1 };
+    let blank = || Analysis {
+        fs,
+        hop,
+        f0: vec![0.0; nframes],
+        f0_smooth: vec![0.0; nframes],
+    };
+    if x.len() < 64 {
+        return blank();
+    }
+
+    let fmin = fmin.clamp(40.0, 1000.0);
+    let fmax = fmax.clamp(fmin * 1.5, 2000.0);
+
+    // Global RMS for an adaptive silence threshold.
+    let mut ss = 0.0f64;
+    for &v in x {
+        ss += (v as f64) * (v as f64);
+    }
+    let g_rms = (ss / x.len() as f64).sqrt() as f32;
+    if g_rms < 1.0e-4 {
+        return blank();
+    }
+    let rms_thr = (g_rms * 0.02).clamp(0.0006, 0.008);
+
+    // Anti-aliased box decimation.
+    let d = ((fs as f32 / 11025.0).round() as usize).max(1);
+    let fs_d = fs as f64 / d as f64;
+    let nd = x.len() / d;
+    if nd < 64 {
+        return blank();
+    }
+    let mut xd = vec![0.0f32; nd];
+    if d == 1 {
+        xd.copy_from_slice(&x[..nd]);
+    } else {
+        let inv = 1.0 / d as f32;
+        for i in 0..nd {
+            let mut acc = 0.0f32;
+            let base = i * d;
+            for k in 0..d {
+                acc += x[base + k];
+            }
+            xd[i] = acc * inv;
+        }
+    }
+
+    let wlen = ((0.032 * fs_d) as usize).max(192);
+    let maxlag = ((fs_d / fmin as f64).ceil() as usize)
+        .min(wlen.saturating_sub(2))
+        .max(2);
+    let minlag = ((fs_d / fmax as f64).floor() as usize)
+        .max(2)
+        .min(maxlag.saturating_sub(1));
+
+    let mut buf = vec![0.0f32; wlen + maxlag + 1];
+    let mut diff = vec![0.0f32; maxlag + 1];
+    let mut dnorm = vec![0.0f32; maxlag + 1];
+    let mut f0 = vec![0.0f32; nframes];
+
+    for i in 0..nframes {
+        let center = i as f64 * hop as f64 / d as f64;
+        let start = center.round() as isize - (wlen as isize) / 2;
+        let mut j = 0usize;
+        while j < buf.len() {
+            let idx = start + j as isize;
+            buf[j] = if idx >= 0 && (idx as usize) < nd {
+                xd[idx as usize]
+            } else {
+                0.0
+            };
+            j += 1;
+        }
+
+        // Frame energy.
+        let mut e = 0.0f64;
+        for &v in &buf[..wlen] {
+            e += (v as f64) * (v as f64);
+        }
+        let rms = (e / wlen as f64).sqrt() as f32;
+        if rms < rms_thr {
+            continue;
+        }
+
+        // Squared difference function.
+        for tau in 1..=maxlag {
+            let mut acc = 0.0f32;
+            let a = &buf[..wlen];
+            let b = &buf[tau..tau + wlen];
+            for k in 0..wlen {
+                let df = a[k] - b[k];
+                acc += df * df;
+            }
+            diff[tau] = acc;
+        }
+
+        // Cumulative mean normalised difference.
+        let mut running = 0.0f32;
+        dnorm[0] = 1.0;
+        for tau in 1..=maxlag {
+            running += diff[tau];
+            dnorm[tau] = if running > 1.0e-12 {
+                diff[tau] * tau as f32 / running
+            } else {
+                1.0
+            };
+        }
+
+        let mut tau = minlag;
+        let mut best_tau = 0usize;
+        while tau <= maxlag {
+            if dnorm[tau] < 0.15 {
+                while tau + 1 <= maxlag && dnorm[tau + 1] < dnorm[tau] {
+                    tau += 1;
+                }
+                best_tau = tau;
+                break;
+            }
+            tau += 1;
+        }
+        if best_tau == 0 {
+            let mut mn = 1.0f32;
+            let mut mt = 0usize;
+            for t in minlag..=maxlag {
+                if dnorm[t] < mn {
+                    mn = dnorm[t];
+                    mt = t;
+                }
+            }
+            if mn < 0.38 && mt > 0 {
+                best_tau = mt;
+            }
+        }
+        if best_tau == 0 {
+            continue;
+        }
+
+        // Parabolic refinement.
+        let mut tau_ref = best_tau as f32;
+        if best_tau > 1 && best_tau < maxlag {
+            let s0 = dnorm[best_tau - 1];
+            let s1 = dnorm[best_tau];
+            let s2 = dnorm[best_tau + 1];
+            let denom = 2.0 * (2.0 * s1 - s2 - s0);
+            if denom.abs() > 1.0e-9 {
+                let delta = (s2 - s0) / denom;
+                if delta.abs() < 1.0 {
+                    tau_ref = best_tau as f32 + delta;
+                }
+            }
+        }
+        let f = fs_d as f32 / tau_ref;
+        if f >= fmin * 0.9 && f <= fmax * 1.1 {
+            f0[i] = f;
+        }
+    }
+
+    // ---- Clean up the F0 track ----
+    // 1) Octave-error correction and mild median smoothing.
+    let mut f0c = f0.clone();
+    for i in 0..nframes {
+        if f0[i] <= 0.0 {
+            continue;
+        }
+        let mut vals: Vec<f32> = Vec::with_capacity(5);
+        for j in -2isize..=2 {
+            let k = i as isize + j;
+            if k >= 0 && (k as usize) < nframes && f0[k as usize] > 0.0 {
+                vals.push(f0[k as usize]);
+            }
+        }
+        if vals.len() < 2 {
+            continue;
+        }
+        vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let med = vals[vals.len() / 2];
+        let mut v = f0[i];
+        if v > 1.6 * med {
+            v *= 0.5;
+        } else if v < 0.62 * med {
+            v *= 2.0;
+        }
+        if (v / med - 1.0).abs() > 0.35 {
+            v = med;
+        }
+        if v < fmin * 0.8 || v > fmax * 1.2 {
+            v = med;
+        }
+        f0c[i] = v;
+    }
+
+    // 2) Bridge very short unvoiced dropouts inside voiced stretches.
+    let mut i = 0usize;
+    while i < nframes {
+        if f0c[i] > 0.0 {
+            i += 1;
+            continue;
+        }
+        let gs = i;
+        while i < nframes && f0c[i] <= 0.0 {
+            i += 1;
+        }
+        let ge = i;
+        let gap = ge - gs;
+        if gap <= 2 && gs > 0 && ge < nframes {
+            let left = f0c[gs - 1];
+            let right = f0c[ge];
+            if left > 0.0 && right > 0.0 {
+                let ratio = (left / right).max(right / left);
+                if ratio < 1.6 {
+                    for k in gs..ge {
+                        let frac = (k - gs + 1) as f32 / (gap + 1) as f32;
+                        f0c[k] = left * (right / left).powf(frac);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3) Interpolate across remaining gaps and smooth over ~0.1 s.
+    let mut filled = f0c.clone();
+    let mut prev: Option<usize> = None;
+    for k in 0..nframes {
+        if filled[k] > 0.0 {
+            if let Some(p) = prev {
+                if k > p + 1 {
+                    for j in p + 1..k {
+                        let frac = (j - p) as f32 / (k - p) as f32;
+                        filled[j] = filled[p] + (filled[k] - filled[p]) * frac;
+                    }
+                }
+            } else if k > 0 {
+                for j in 0..k {
+                    filled[j] = filled[k];
+                }
+            }
+            prev = Some(k);
+        }
+    }
+    if let Some(p) = prev {
+        for j in p + 1..nframes {
+            filled[j] = filled[p];
+        }
+    } else {
+        filled.fill(0.0);
+    }
+    let win = ((0.05 * fs as f64 / hop as f64).round() as usize).max(1);
+    let mut smooth = vec![0.0f32; nframes];
+    if prev.is_some() {
+        let mut prefix = vec![0.0f64; nframes + 1];
+        for k in 0..nframes {
+            prefix[k + 1] = prefix[k] + filled[k] as f64;
+        }
+        for k in 0..nframes {
+            let a = k.saturating_sub(win);
+            let b = (k + win + 1).min(nframes);
+            let sum = prefix[b] - prefix[a];
+            smooth[k] = (sum / (b - a) as f64) as f32;
+        }
+    }
+
+    Analysis {
+        fs,
+        hop,
+        f0: f0c,
+        f0_smooth: smooth,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Time mapping
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+enum MapKind {
+    /// Two linear segments: fixed region then leftover region.
+    Linear { offset: f64, left: f64, right: f64, stretch: f64, length: f64 },
+    /// Fixed region followed by ping-pong looping over [left, right].
+    Loop { offset: f64, left: f64, right: f64, stretch: f64, leftover: f64, length: f64 },
+}
+
+#[derive(Clone, Debug)]
+pub struct TimeMap {
+    kind: MapKind,
+}
+
+impl TimeMap {
+    pub fn build(args: &ResamplerArgs, total_dur: f64, cfg: &Config) -> TimeMap {
+        let offset = args.offset as f64;
+        let fixed_length = args.fixed_length as f64;
+        let stretch_end = if args.end_blank < 0.0 {
+            args.end_blank as f64 - offset + total_dur
+        } else {
+            args.end_blank as f64
+        };
+        let left = offset + fixed_length;
+        let right = total_dur - stretch_end;
+        let leftover = right - left;
+        let stretch =
+            2f64.powf(1.0 - 0.01 * args.velocity as f64) * fixed_length;
+        let length = if args.length_require < 0.0 {
+            total_dur
+        } else {
+            args.length_require as f64
+        };
+        let length = length.max(0.0);
+        let stretched = length - stretch;
+
+        let ext_method = if args.flags.e == 1 {
+            1
+        } else if args.flags.e == -1 {
+            2
+        } else if cfg.synthesis_duration_extension_method != 0 {
+            cfg.synthesis_duration_extension_method
+        } else if stretched > 6.0 * leftover && leftover < 0.3 {
+            1
+        } else if stretched < 0.0 {
+            1
+        } else {
+            2
+        };
+
+        if ext_method == 2 && leftover > 1.0e-9 {
+            TimeMap {
+                kind: MapKind::Loop {
+                    offset,
+                    left,
+                    right,
+                    stretch: stretch.max(0.0),
+                    leftover,
+                    length,
+                },
+            }
+        } else {
+            TimeMap {
+                kind: MapKind::Linear {
+                    offset,
+                    left,
+                    right,
+                    stretch,
+                    length,
+                },
+            }
+        }
+    }
+
+    /// Map an output time (seconds) to a source time (seconds).
+    pub fn map(&self, t: f64) -> f64 {
+        match &self.kind {
+            MapKind::Linear {
+                offset,
+                left,
+                right,
+                stretch,
+                length,
+            } => {
+                let t = t.clamp(0.0, *length);
+                if *stretch <= 1.0e-12 {
+                    let d = if *length > 0.0 { t / *length } else { 0.0 };
+                    return *left + (right - left) * d;
+                }
+                if t <= *stretch {
+                    let d = if *stretch > 0.0 { t / *stretch } else { 0.0 };
+                    offset + (left - offset) * d
+                } else if *length > *stretch {
+                    let d = (t - *stretch) / (*length - *stretch);
+                    left + (right - left) * d
+                } else {
+                    *left
+                }
+            }
+            MapKind::Loop {
+                offset,
+                left,
+                right,
+                stretch,
+                leftover,
+                length,
+            } => {
+                let t = t.clamp(0.0, *length);
+                if *stretch > 1.0e-12 && t <= *stretch {
+                    return offset + (left - offset) * (t / *stretch);
+                }
+                let u = (t - *stretch).max(0.0);
+                let k = (u / *leftover).floor() as i64;
+                let phase = (u - k as f64 * *leftover).clamp(0.0, 1.0);
+                let frac = phase / *leftover;
+                if k & 1 == 0 {
+                    left + (right - left) * frac
+                } else {
+                    right + (left - right) * frac
+                }
+            }
+        }
+    }
+}
+
+/// Catmull-Rom interpolation of a control sequence at fractional position.
+fn interp_cubic(v: &[f32], pos: f64) -> f32 {
+    let n = v.len();
+    if n == 0 {
+        return 0.0;
+    }
+    if n == 1 {
+        return v[0];
+    }
+    let p = pos.clamp(0.0, (n - 1) as f64);
+    let i = p.floor() as usize;
+    let f = (p - i as f64) as f32;
+    let i1 = (i + 1).min(n - 1);
+    let i0 = i.saturating_sub(1);
+    let i2 = (i + 2).min(n - 1);
+    let p0 = v[i0];
+    let p1 = v[i];
+    let p2 = v[i1];
+    let p3 = v[i2];
+    let a = -0.5 * p0 + 1.5 * p1 - 1.5 * p2 + 0.5 * p3;
+    let b = p0 - 2.5 * p1 + 2.0 * p2 - 0.5 * p3;
+    let c = -0.5 * p0 + 0.5 * p2;
+    ((a * f + b) * f + c) * f + p1
+}
+
+pub(crate) fn pitchbend_cents(args: &ResamplerArgs, t: f64) -> f32 {
+    if args.tempo <= 0.0 || args.pitch_bend.is_empty() {
+        return 0.0;
+    }
+    let step = 0.625 / args.tempo as f64;
+    if step <= 0.0 {
+        return 0.0;
+    }
+    interp_cubic(&args.pitch_bend, t / step)
+}
+
+// ---------------------------------------------------------------------------
+// Synthesis
+// ---------------------------------------------------------------------------
+
+struct SynthContext<'a> {
+    x: &'a [f32],
+    fs: u32,
+    analysis: &'a Analysis,
+    args: &'a ResamplerArgs,
+    flags: &'a Flags,
+    map: &'a TimeMap,
+    note_hz: f64,
+    formant: f32,
+    marks: &'a [f64],
+    /// Per-frame log-frequency jitter for the `Mp` flag (natural log).
+    jitter: &'a [f32],
+    jitter_gain: f32,
+}
+
+impl<'a> SynthContext<'a> {
+    /// Returns (source F0, target F0); both 0 when the mapped source is
+    /// unvoiced.
+    fn target_f0(&self, t: f64) -> (f32, f32) {
+        let s = self.map.map(t);
+        let srcf0 = self.analysis.f0_at(s);
+        if srcf0 <= 0.0 {
+            return (0.0, 0.0);
+        }
+        let mut target = if self.flags.pitch_scale > 0.0 {
+            srcf0 as f64 * self.flags.pitch_scale as f64
+        } else if self.note_hz > 0.0 {
+            let cents = pitchbend_cents(self.args, t) as f64;
+            let mut target = self.note_hz * 2f64.powf(cents / 1200.0);
+            let smooth = self.analysis.f0_smooth_at(s) as f64;
+            if smooth > 1.0 && self.args.modulation != 0.0 {
+                // Same formula as OpenMoresampler's lmix_modify_data.
+                let note_hz_no_t = self.note_hz;
+                let mix = target
+                    + (srcf0 as f64 - smooth)
+                        * self.args.modulation as f64
+                        * (note_hz_no_t * 0.01)
+                        / smooth;
+                if mix > 0.0 {
+                    target = mix;
+                }
+            }
+            target
+        } else {
+            srcf0 as f64
+        };
+        if !target.is_finite() {
+            target = srcf0 as f64;
+        }
+        // Mp: random pitch deviation, smoothed over 0.2 s like the C core.
+        if self.jitter.len() > 1 && self.jitter_gain > 0.0 {
+            let hop_s = self.analysis.hop as f64 / self.fs as f64;
+            let idx = (t / hop_s).round().clamp(0.0, (self.jitter.len() - 1) as f64) as usize;
+            let j = self.jitter[idx] as f64 * self.jitter_gain as f64;
+            target *= j.exp();
+            if !target.is_finite() {
+                target = srcf0 as f64;
+            }
+        }
+        (srcf0, target.clamp(20.0, 4000.0) as f32)
+    }
+}
+
+/// Small deterministic PRNG used for jitter/growl noise so that synthesis
+/// stays reproducible between runs.
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Rng(seed.max(1))
+    }
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+    /// Uniform float in [0, 1).
+    #[inline]
+    fn f32(&mut self) -> f32 {
+        (self.next_u64() >> 40) as f32 / 16_777_216.0
+    }
+    /// Standard normal via Box-Muller.
+    fn normal(&mut self) -> f32 {
+        let u1 = self.f32().max(1.0e-7);
+        let u2 = self.f32();
+        (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos()
+    }
+}
+
+/// Build the smoothed log-frequency jitter track used by the `Mp` flag.
+/// Mirrors `lmix_modify_data`: white noise of std `Mp * 0.01` moved-averaged
+/// over `0.2 s`.
+fn build_jitter(n: usize, fs: u32, hop: usize, flags: &Flags) -> Vec<f32> {
+    if flags.mp <= 0.0 || n == 0 {
+        return Vec::new();
+    }
+    let mut rng = Rng::new(0x9E37_79B9_7F4A_7C15);
+    let mut noise = vec![0.0f32; n];
+    for v in noise.iter_mut() {
+        *v = rng.normal() * flags.mp * 0.01;
+    }
+    let half = (((0.1 * fs as f64) / hop as f64).round() as usize).max(1);
+    let mut prefix = vec![0.0f64; n + 1];
+    for i in 0..n {
+        prefix[i + 1] = prefix[i] + noise[i] as f64;
+    }
+    let mut out = vec![0.0f32; n];
+    for i in 0..n {
+        let a = i.saturating_sub(half);
+        let b = (i + half + 1).min(n);
+        out[i] = ((prefix[b] - prefix[a]) / (b - a) as f64) as f32;
+    }
+    out
+}
+
+fn nearest_mark(marks: &[f64], target: f64) -> Option<f64> {
+    if marks.is_empty() {
+        return None;
+    }
+    let idx = marks.partition_point(|&m| m < target);
+    let mut best = f64::NAN;
+    let mut best_d = f64::INFINITY;
+    if idx < marks.len() {
+        let d = (marks[idx] - target).abs();
+        if d < best_d {
+            best_d = d;
+            best = marks[idx];
+        }
+    }
+    if idx > 0 {
+        let d = (target - marks[idx - 1]).abs();
+        if d < best_d {
+            best = marks[idx - 1];
+        }
+    }
+    Some(best)
+}
+
+/// Find pitch marks at waveform extrema one period apart in voiced regions.
+fn build_marks(x: &[f32], a: &Analysis) -> Vec<f64> {
+    let fs = a.fs as f64;
+    let hop = a.hop;
+    let n = x.len() as isize;
+    let mut marks: Vec<f64> = Vec::new();
+    if n <= 0 || a.f0.is_empty() {
+        return marks;
+    }
+    // Choose a consistent peak polarity for the whole file.
+    let mut skew = 0.0f64;
+    for &v in x {
+        let v = v as f64;
+        skew += v * v * v;
+    }
+    let positive = skew >= 0.0;
+
+    let nfrm = a.f0.len();
+    let mut i = 0usize;
+    while i < nfrm {
+        if a.f0[i] <= 0.0 {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < nfrm && a.f0[i] > 0.0 {
+            i += 1;
+        }
+        let end = i;
+        let t0 = start as f64 * hop as f64 / fs;
+        let t1 = end as f64 * hop as f64 / fs;
+        let f_start = a.f0[start].max(20.0) as f64;
+        let mut t = t0 + 0.5 / f_start;
+        let mut guard = 0usize;
+        while t < t1 && guard < 200_000 {
+            guard += 1;
+            let fi = ((t * fs / hop as f64).round() as isize)
+                .clamp(start as isize, (end - 1) as isize) as usize;
+            let f = a.f0[fi].max(20.0) as f64;
+            let period = fs / f;
+            let pred = (t * fs).round() as isize;
+            let rad = (0.30 * period).round() as isize;
+            let mut best_idx = pred;
+            let mut best_val = f64::NEG_INFINITY;
+            for j in -rad..=rad {
+                let idx = pred + j;
+                if idx < 0 || idx >= n {
+                    continue;
+                }
+                let v = x[idx as usize] as f64;
+                let val = if positive { v } else { -v };
+                if val > best_val {
+                    best_val = val;
+                    best_idx = idx;
+                }
+            }
+            let m = best_idx as f64;
+            let ok = best_idx >= 0
+                && (best_idx as usize) < x.len()
+                && marks.last().map_or(true, |&last| m > last + 0.35 * period);
+            if ok {
+                marks.push(m);
+                t = (m + period) / fs;
+            } else {
+                t = (pred as f64 + period) / fs;
+            }
+        }
+    }
+    marks
+}
+
+#[inline]
+fn add_voiced_grain(
+    y: &mut [f32],
+    wsum: &mut [f32],
+    x: &[f32],
+    center: isize,
+    mark: f64,
+    half: f32,
+    formant: f32,
+    gain: f32,
+) {
+    let limit = wsum.len() as isize;
+    let h_i = half.ceil() as isize;
+    let inv_h = 1.0 / half;
+
+    // Remove the local mean of the grain so that periodising a short grain
+    // (e.g. a half-period window when shifting up an octave) does not create
+    // a DC offset or low-frequency thump.
+    let mut mean = 0.0f32;
+    let mut wtot = 0.0f32;
+    for k in -h_i..=h_i {
+        let kf = k as f32;
+        let w = 0.5 * (1.0 + (PI * kf * inv_h).cos());
+        if w <= 0.0 {
+            continue;
+        }
+        let src_pos = mark + (kf * formant) as f64;
+        mean += w * sample_cubic(x, src_pos);
+        wtot += w;
+    }
+    if wtot > 1.0e-6 {
+        mean /= wtot;
+    }
+
+    for k in -h_i..=h_i {
+        let oi = center + k;
+        if oi < 0 || oi >= limit {
+            continue;
+        }
+        let kf = k as f32;
+        let w = 0.5 * (1.0 + (PI * kf * inv_h).cos());
+        if w <= 0.0 {
+            continue;
+        }
+        let src_pos = mark + (kf * formant) as f64;
+        let v = sample_cubic(x, src_pos) - mean;
+        let u = oi as usize;
+        y[u] += v * w * gain;
+        wsum[u] += w;
+    }
+}
+
+#[inline]
+fn add_unvoiced_grain(
+    y: &mut [f32],
+    wsum: &mut [f32],
+    x: &[f32],
+    center: isize,
+    src_center: f64,
+    half: f32,
+) {
+    let limit = wsum.len() as isize;
+    let h_i = half.ceil() as isize;
+    let inv_h = 1.0 / half;
+    for k in -h_i..=h_i {
+        let oi = center + k;
+        if oi < 0 || oi >= limit {
+            continue;
+        }
+        let kf = k as f32;
+        let w = 0.5 * (1.0 + (PI * kf * inv_h).cos());
+        if w <= 0.0 {
+            continue;
+        }
+        let v = sample_cubic(x, src_center + k as f64);
+        let u = oi as usize;
+        y[u] += v * w;
+        wsum[u] += w;
+    }
+}
+
+pub struct SynthResult {
+    /// Mixed output (voiced + noise + silent tail).
+    pub samples: Vec<f32>,
+    /// Voiced (PSOLA) component, length `active_len`. Kept separate so that
+    /// flag effects can process harmonics and noise independently, like the
+    /// harmonic/noise model of the original engine.
+    pub voiced: Vec<f32>,
+    /// Unvoiced component (consonants / breath), length `active_len`.
+    pub noise: Vec<f32>,
+    pub voiced_grains: usize,
+    pub total_grains: usize,
+    pub active_len: usize,
+    pub fs: u32,
+    /// Output pitch instants (voiced grain centres), used by the `MG`/`MD`
+    /// hop-synchronous OLA effects.
+    pub instants: Vec<usize>,
+}
+
+/// Synthesize the output waveform at `fs` using TD-PSOLA.
+pub fn synthesize(
+    x: &[f32],
+    fs: u32,
+    analysis: &Analysis,
+    args: &ResamplerArgs,
+    flags: &Flags,
+    map: &TimeMap,
+    note_hz: f64,
+    out_len: usize,
+) -> SynthResult {
+    let marks = build_marks(x, analysis);
+    let formant = (1.0 - 0.01 * flags.g as f64).clamp(0.25, 4.0) as f32;
+
+    // OpenMoresampler's LLSM renderer only produces frames up to
+    // `(nfrm_out - 1) * hop` (plus a tiny filter tail) and leaves the last
+    // `4 * hop` samples as zero padding. Mirror that layout so clips do not
+    // run ~20 ms too long and end abruptly in the middle of a period.
+    let hop = hop_from_fs(fs);
+    let body_frames = (out_len / hop).saturating_sub(4);
+    let active_len = if body_frames > 1 {
+        (((body_frames - 1) * hop) + 120).min(out_len)
+    } else {
+        out_len
+    };
+
+    let jitter = build_jitter(active_len / analysis.hop + 2, fs, analysis.hop, flags);
+    // `Ms` stabilises the pitch track: it damps the Mp jitter.
+    let jitter_gain = (1.0 - 0.08 * flags.ms as f32).clamp(0.05, 1.0);
+    let ctx = SynthContext {
+        x,
+        fs,
+        analysis,
+        args,
+        flags,
+        map,
+        note_hz,
+        formant,
+        marks: &marks,
+        jitter: &jitter,
+        jitter_gain,
+    };
+
+    let mut yv = vec![0.0f32; active_len];
+    let mut yn = vec![0.0f32; active_len];
+    let mut wsum = vec![0.0f32; active_len];
+    let mut voiced_grains = 0usize;
+    let mut total_grains = 0usize;
+
+    let mut instants: Vec<usize> = Vec::new();
+
+    let fs_f = fs as f64;
+    let hop_u = ((fs as f32 * 0.0029).round() as usize).max(32);
+    let half_u = (hop_u * 2) as f32;
+
+    let mut pos: f64 = 0.0;
+    let max_grains = (active_len / 8).max(1024) * 4;
+    while pos < active_len as f64 && total_grains < max_grains {
+        total_grains += 1;
+        let t = pos / fs_f;
+        let s = map.map(t);
+        let (srcf0, f0o) = ctx.target_f0(t);
+        let center = pos.round() as isize;
+        if srcf0 > 0.0 && f0o > 0.0 && !marks.is_empty() {
+            let t_src = fs as f32 / srcf0;
+            let t_out = (fs as f32 / f0o).max(4.0);
+            // Grain window half-width:
+            //  - pitch up (T_out <= T_src): T_out gives 50 % overlap (COLA)
+            //    and a clean periodisation at the target period.
+            //  - pitch down (T_out > T_src): T_src keeps the grain centred on
+            //    a single source pitch mark so that adjacent source periods
+            //    do not leak the original pitch back into the output.
+            let half = if t_out <= t_src { t_out } else { t_src }.clamp(8.0, 16384.0);
+            if let Some(mark) = nearest_mark(&marks, s * fs_f) {
+                add_voiced_grain(&mut yv, &mut wsum, x, center, mark, half, formant, 1.0);
+                voiced_grains += 1;
+                instants.push(center.clamp(0, active_len as isize - 1) as usize);
+            } else {
+                add_unvoiced_grain(
+                    &mut yn,
+                    &mut wsum,
+                    x,
+                    center,
+                    s * fs_f,
+                    half_u * 0.5,
+                );
+            }
+            pos += t_out as f64;
+        } else {
+            add_unvoiced_grain(&mut yn, &mut wsum, x, center, s * fs_f, half_u);
+            pos += hop_u as f64;
+        }
+    }
+
+    // Normalise overlapping windows. A small floor avoids extreme gains where
+    // Hann windows only touch (boundaries, large downward pitch shifts).
+    for i in 0..active_len {
+        let d = wsum[i].max(0.25);
+        yv[i] /= d;
+        yn[i] /= d;
+    }
+
+    let mut samples = vec![0.0f32; out_len];
+    for i in 0..active_len {
+        samples[i] = yv[i] + yn[i];
+    }
+
+    SynthResult {
+        samples,
+        voiced: yv,
+        noise: yn,
+        voiced_grains,
+        total_grains,
+        active_len,
+        fs,
+        instants,
+    }
+}
+
+/// Apply OpenMoresampler-style UTAU normalisation (or plain volume scaling).
+/// Scales the voiced/noise components and the mixed buffer together so the
+/// harmonic/noise balance established by the flag effects is preserved.
+/// Mirrors `lmix_normalize_data` / `lmix_scale_volume`.
+pub fn apply_gain(
+    res: &mut SynthResult,
+    fs: u32,
+    volume: f32,
+    flags: &Flags,
+    cfg: &Config,
+) {
+    if res.samples.is_empty() {
+        return;
+    }
+    let mut gain = 1.0f32;
+    if cfg.synthesis_utau_style_normalization != 0 {
+        // Only normalise when the result actually contains voiced material.
+        if res.voiced_grains > 4 {
+            let y = &res.samples;
+            // Find the strongest short frame and use its peak as reference.
+            let win = ((fs as f32 * 0.012) as usize).max(64);
+            let step = (win / 4).max(16);
+            let mut best_e = -1.0f64;
+            let mut best_c = 0usize;
+            let mut i = 0usize;
+            while i + win <= y.len() {
+                let mut e = 0.0f64;
+                for &v in &y[i..i + win] {
+                    e += (v as f64) * (v as f64);
+                }
+                if e > best_e {
+                    best_e = e;
+                    best_c = i;
+                }
+                i += step;
+            }
+            let lo = best_c;
+            let hi = (best_c + win).min(y.len());
+            let peak = y[lo..hi]
+                .iter()
+                .fold(0.0f32, |acc, &v| acc.max(v.abs()));
+            if peak > 1.0e-6 && best_e > 0.0 {
+                let target = 0.005 * volume;
+                gain = ((target / peak - 1.0) * 0.01 * flags.p + 1.0).clamp(0.0, 200.0);
+            }
+        }
+    } else {
+        gain = volume * 0.01;
+    }
+    if (gain - 1.0).abs() > f32::EPSILON {
+        for v in res.voiced.iter_mut() {
+            *v *= gain;
+        }
+        for v in res.noise.iter_mut() {
+            *v *= gain;
+        }
+        for v in res.samples.iter_mut() {
+            *v *= gain;
+        }
+    }
+}
+
+/// Convert a note name / frequency string into the target note frequency
+/// with the `t` (cents) flag applied.
+pub fn note_frequency(args: &ResamplerArgs, flags: &Flags) -> f64 {
+    let base = crate::args::pitch_to_hz(&args.pitch).unwrap_or(0.0);
+    base * 2f64.powf(flags.t as f64 / 1200.0)
+}
+
+/// Analysis/synthesis hop size: next power of two >= fs * 5 ms (256 @ 44100).
+pub fn hop_from_fs(fs: u32) -> usize {
+    let target = fs as f32 * 0.005;
+    let mut h = 2usize;
+    while (h as f32) < target {
+        h <<= 1;
+    }
+    h
+}
+
+/// Output frame count matching OpenMoresampler's layout:
+/// `floor(length * fs / hop) * hop + 4 * hop`.
+pub fn output_frame_count(length_sec: f64, fs: u32) -> usize {
+    let hop = hop_from_fs(fs);
+    let nfrm = (length_sec.max(0.0) * fs as f64 / hop as f64).floor() as usize;
+    (nfrm * hop + 4 * hop).max(hop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::args::parse_resampler_args;
+    use std::collections::HashMap;
+    use std::ffi::OsString;
+
+    fn sine(freq: f32, fs: u32, secs: f32) -> Vec<f32> {
+        let n = (fs as f32 * secs) as usize;
+        (0..n)
+            .map(|i| (2.0 * PI * freq * i as f32 / fs as f32).sin() * 0.4)
+            .collect()
+    }
+
+    #[test]
+    fn yin_finds_sine_pitch() {
+        let fs = 44100;
+        let x = sine(220.0, fs, 0.5);
+        let a = analyze(&x, fs, 80.0, 800.0);
+        let mid = a.f0[a.f0.len() / 2];
+        assert!((mid - 220.0).abs() < 4.0, "f0={}", mid);
+        assert!(a.voiced_count() > 20);
+    }
+
+    #[test]
+    fn yin_rejects_silence() {
+        let x = vec![0.0f32; 44100];
+        let a = analyze(&x, 44100, 80.0, 800.0);
+        assert_eq!(a.voiced_count(), 0);
+    }
+
+    #[test]
+    fn note_frequency_applies_cents() {
+        let mk = |v: &[&str]| -> Vec<OsString> { v.iter().map(OsString::from).collect() };
+        let argv = mk(&["in.wav", "out.wav", "A4", "100", "t100", "0", "100", "0", "0", "100", "0"]);
+        let a = parse_resampler_args(&argv, &HashMap::new()).unwrap();
+        let hz = note_frequency(&a, &a.flags);
+        assert!((hz - 440.0 * 2f64.powf(1.0 / 12.0)).abs() < 1e-3, "hz={}", hz);
+    }
+
+    fn base_args(pitch: &str, flags: &str) -> ResamplerArgs {
+        let mk = |v: &[&str]| -> Vec<OsString> { v.iter().map(OsString::from).collect() };
+        let argv = mk(&[
+            "in.wav", "out.wav", pitch, "100", flags, "0", "300", "150", "50", "100", "0",
+            "!120", "AA#20#",
+        ]);
+        parse_resampler_args(&argv, &HashMap::new()).unwrap()
+    }
+
+    #[test]
+    fn synth_keeps_duration_and_pitch() {
+        let fs = 44100;
+        // Source: 300 ms vowel-like tone at 220 Hz.
+        let x = sine(220.0, fs, 0.4);
+        let a = analyze(&x, fs, 80.0, 800.0);
+        let args = base_args("A4", "g0B0H0P0");
+        let map = TimeMap::build(&args, x.len() as f64 / fs as f64, &Config::default());
+        let out_len = output_frame_count(args.length_require as f64, fs);
+        let note_hz = note_frequency(&args, &args.flags);
+        let res = synthesize(&x, fs, &a, &args, &args.flags, &map, note_hz, out_len);
+        assert_eq!(res.samples.len(), out_len);
+        assert!(res.voiced_grains > 10);
+        // Middle section should be near 440 Hz.
+        let mid = &res.samples[out_len / 2 - 2048..out_len / 2 + 2048];
+        let mut zc = 0;
+        for w in mid.windows(2) {
+            if (w[0] <= 0.0) != (w[1] <= 0.0) {
+                zc += 1;
+            }
+        }
+        let est = zc as f32 * fs as f32 / (2.0 * mid.len() as f32);
+        assert!((est - 440.0).abs() < 25.0, "est={}", est);
+        let peak = res.samples.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+        assert!(peak > 0.1 && peak < 1.0, "peak={}", peak);
+    }
+}

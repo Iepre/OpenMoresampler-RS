@@ -1,0 +1,16 @@
+[package]
+name = "moresampler-rs"
+version = "1.0.0"
+edition = "2021"
+description = "Native 64-bit UTAU/OpenUtau resampler written in Rust"
+license = "GPL-3.0-only"
+repository = "https://github.com/Iepre/OpenMoresampler-RS"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

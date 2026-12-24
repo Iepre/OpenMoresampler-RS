@@ -1,112 +1,109 @@
-# OpenMoresampler
+# OpenMoresampler-RS
 
-OpenMoresampler 是 Moresampler 0.8.4 的非官方开源实现，与 Moresampler 没有隶属关系。本项目的许可证仅适用于项目作者有权授权的代码，不包含、也不暗示授予对 Moresampler 原版程序及其名称、商标、模型、数据或其他受保护内容的任何许可。相关权利归其原作者或相应权利人所有。使用者应根据具体用途自行确认并取得所需授权。
+**moresampler-rs** is a native 64-bit UTAU / OpenUtau resampler written in Rust.
+It is a standalone, dependency-free executable (`moresampler-rs.exe`) supporting
+the full standard Moresampler flag set plus OpenUtau expression flags.
 
-项目仍处于兼容验证阶段，不保证输出与 Moresampler 0.8.4 完全一致。
+The **moresampler-rs v1** release distributes only the Rust resampler
+(`moresampler-rs.exe`) and its source code. The legacy C build and other helper
+binaries are not part of this release.
 
+OpenMoresampler is an unofficial open-source implementation of Moresampler
+0.8.4 and is not affiliated with Moresampler. The license of this project
+applies only to code that the project authors are entitled to license; it does
+not include or imply any license to the original Moresampler program, its
+name, trademarks, models, data, or other protected content. All such rights
+belong to their respective authors or rights holders. Users should determine
+and obtain any required authorization for their specific use.
 
-## 构建
+The project is still in a compatibility-validation stage, and output is not
+guaranteed to match Moresampler 0.8.4 exactly.
 
-请使用 GCC 编译器
+## Features
 
-### 64 位
+- Native 64-bit Rust resampler (`rust-resampler/`), no external crate
+  dependencies, built with LTO.
+- Full Moresampler flag support: `g t Y e b A P u Mt Mb Md Mm Ms ME Mo Mr MC
+  MG MD _m Me _f _o _s Mp M<n>` plus OpenUtau expression flags `B`
+  (breathiness) and `H` (low-pass).
+- `moreconfig.txt` support (output rate/bit depth, normalisation, loudness
+  preservation, F0 range, meta flags).
+- Mode dispatcher compatible with the original `detect_mode`: resampler calls
+  run natively in Rust; wavtool, otogen, and LLSM data-pack synthesis are
+  delegated to an optional companion C core executable (`moresampler-c.exe` or
+  the `MORESAMPLER_CORE` environment variable) when available. The companion is
+  not included in the moresampler-rs release.
+- Non-interactive otogen CLI options when a companion C core is used
+  (`--format`, `--yes`, `--overwrite/--update`, `--vcv/--no-vcv`,
+  `--cvvc/--no-cvvc`, `--exclude/--no-exclude`, `--rename/--no-rename`,
+  `--suffix`, `--help`).
 
-在 PowerShell 中进入源码目录后运行：
+See [`rust-resampler/README.md`](rust-resampler/README.md) for full
+documentation: flag reference, `moreconfig.txt` keys, benchmark results, and
+limitations.
+
+## Building
 
 ```powershell
-cmake -S . -B build -G "MinGW Makefiles" -DMORESAMPLER_ARCH=64 -DCMAKE_BUILD_TYPE=Release
-cmake --build build --parallel
+cd rust-resampler
+cargo test
+cargo build --release
+.\target\release\moresampler-rs.exe --selftest
 ```
 
-生成的程序位于 `build\moresampler.exe`。
+The release executable is `rust-resampler\target\release\moresampler-rs.exe`.
+Rust MSVC is required to build (tested with Rust 1.100.1).
 
-### 32 位
+## Usage
 
-32 位构建需要真正的 32 位 MinGW 工具链，或支持 `-m32` 且已安装对应运行库的 GCC/Clang：
+### OpenUtau / UTAU
 
-```powershell
-cmake -S . -B build32 -G "MinGW Makefiles" -DMORESAMPLER_ARCH=32 -DCMAKE_BUILD_TYPE=Release
-cmake --build build32 --parallel
-```
+Select `moresampler-rs.exe` as the resampler.
 
-`MORESAMPLER_ARCH` 的默认值是 `32`。只安装了常见的 64 位 MinGW 时，请显式指定 `-DMORESAMPLER_ARCH=64`。
-
-
-## 使用
-
-### 在 UTAU 宿主中使用
-
-将 `moresampler.exe` 同时配置为 resampler 和 wavtool。程序会根据宿主传入的参数自动选择运行模式，不提供图形界面。
-
-首次处理一个音源时会生成分析缓存。建议在批量渲染前先备份音源目录，并确认生成的 `.llsm`、`.mrq` 和音频结果可以正常使用。
-
-兼容的 resampler 参数格式为：
+Resampler argument format:
 
 ```text
-moresampler <输入音频> <输出音频> <音高> <辅音速度> [flags] [offset] [length] [consonant] [cutoff] [volume] [modulation] [!tempo] [pitchbend]
+moresampler-rs <input.wav> <output.wav> <pitch> <velocity> [flags] [offset] [length] [consonant] [cutoff] [volume] [modulation] [!tempo] [pitchbend]
 ```
 
-一般用户不需要手动拼接这条命令，UTAU 或 OpenUtau 会负责传参。
-
-### 自动生成 oto.ini
-
-> 运行前请备份已有的 `oto.ini` 和音源目录。32 位构建已用合成音和语音样本做过原版对照，真实歌声音源仍需人工检查分段和时间参数。
-
-把音源目录作为唯一参数传入：
+### Diagnostics
 
 ```powershell
-.\moresampler.exe "\path\to\MyVoicebank"
+moresampler-rs.exe --version
+moresampler-rs.exe --help
+moresampler-rs.exe --selftest
 ```
 
-程序会询问录音格式、统一后缀等信息，然后在目标目录写入 `oto.ini`。如果目标目录已有 `oto.ini`，程序会读取并可能覆盖它。
+## Directory structure (Rust)
 
-直接扫描目录时至少需要 15 个 `.wav` 文件。也可以在同一目录放置 `index.csv`，每行写入文件名和发音，例如 `001.wav,ka_ki_ku`。使用索引时不检查 15 个文件的下限。
-
-遇到缺少逗号的行时，程序会停止读取索引，只用此前读到的条目继续生成。索引为空或首行缺少逗号时，选择覆盖会清空已有的 `oto.ini`。
-
-### 合成 LLSM 数据
-
-把兼容的 LLSM/LMIX 数据文件作为唯一参数传入时，程序会在当前工作目录写出 `output.wav`：
-
-```powershell
-.\moresampler.exe ".\sample.llsm"
-```
-
-
-## 目录结构
-
-| 路径 | 内容 |
+| Path | Description |
 | --- | --- |
-| `main.c` | 运行模式检测和程序入口 |
-| `resampler.*` | UTAU resampler 参数解析与合成流程 |
-| `wavtool.*` | 音符拼接、包络和最终音频输出 |
-| `lmix/` | LLSM 中间数据的分析、修改和合成 |
-| `xchg.*` | LLSM/LMIX 数据交换格式 |
-| `nebula/` | Nebula F0 估计 |
-| `otogen/` | 自动原音设定生成 |
-| `external/` | 随源码编译的第三方组件 |
+| `rust-resampler/src/main.rs` | CLI, mode routing, companion delegation, resampler pipeline, WAV output |
+| `rust-resampler/src/args.rs` | UTAU/OpenUtau argument and pitch-bend parsing |
+| `rust-resampler/src/flags.rs` | Flag table (Moresampler flags, OpenUtau `B`/`H`, meta flags) |
+| `rust-resampler/src/config.rs` | `moreconfig.txt` loader |
+| `rust-resampler/src/audio.rs` | WAV/AIFF I/O and sinc sample-rate conversion |
+| `rust-resampler/src/dsp.rs` | YIN F0 analysis, time mapping, TD-PSOLA, normalisation |
+| `rust-resampler/src/effects.rs` | FFT/STFT filter effects, breath/growl/distortion, low-pass |
+| `rust-resampler/tools/compare.py` | Optional Python comparison helper |
+| `rust-resampler/README.md` | Full English documentation |
 
-## 已知限制
+The repository root also retains the original OpenMoresampler C source tree
+for historical reference and optional companion builds.
 
-- 32位与原版存在少量数值差异
-- 当前只支持 Windows。
-- 尚不能保证所有 flag、配置项和缓存版本与原版一致。
-- 32 位和 64 位构建可能在浮点结果、性能和旧缓存兼容性上存在差异。
-- 64 位构建自动生成的 `oto.ini` 时间参数可能与 32 位构建不同。
+## Known limitations
 
+- The Rust engine is not a bit-for-bit clone of the LMIX engine; it matches
+  pitch curves and perceived sound rather than individual samples.
+- The Rust resampler does not read or write `.llsm` / `.llsm.tmp` / `desc.mrq`
+  caches; it always analyzes the WAV input.
+- Modes that require the optional companion C core (wavtool, otogen, LLSM
+  synthesis) return an error if `moresampler-c.exe` is not available.
 
-## 致谢
+## Acknowledgements
 
-- Moresampler 及其作者 [Kanru Hua](https://github.com/Sleepwalking)
+- Moresampler and its author [Kanru Hua](https://github.com/Sleepwalking)
 - [libllsm](https://github.com/Sleepwalking/libllsm)
 - [Nebula](https://github.com/Sleepwalking/nebula)
 - [SHIRO](https://github.com/Sleepwalking/SHIRO)
 - [ciglet](https://github.com/Sleepwalking/ciglet)
-- [cJSON](https://github.com/DaveGamble/cJSON)
-- [fastapprox](https://github.com/etheory/fastapprox)
-- [FastLZ](https://github.com/ariya/FastLZ)
-- [libaiff](https://aifftools.sourceforge.net/libaiff/)
-- [liblrhsmm](https://github.com/Sleepwalking/liblrhsmm)
-- [libgvps](https://github.com/Sleepwalking/libgvps)
-- [Lua 5.3.3](https://www.lua.org/versions.html#5.3)
-- [mrq](https://github.com/Sleepwalking/mrq)
