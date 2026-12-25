@@ -1,0 +1,689 @@
+//! Japanese mora (kana/romaji) helpers used by the native Rust otogen.
+//!
+//! The compact kana table covers the standard Japanese mora used by UTAU
+//! voicebanks so that CV/VCV/CVVC aliases can be expanded from filenames or
+//! `index.csv` aliases without an external dictionary.
+
+pub const VOWELS: [&str; 5] = ["a", "i", "u", "e", "o"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Script {
+    Romaji,
+    Hiragana,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mora {
+    pub romaji: String,
+    pub kana: String,
+    pub consonant: String,
+    pub vowel: Option<String>,
+}
+
+impl Mora {
+    pub fn has_consonant(&self) -> bool {
+        !self.consonant.is_empty()
+    }
+
+    pub fn vowel(&self) -> Option<&str> {
+        self.vowel.as_deref()
+    }
+
+    pub fn display(&self, script: Script) -> String {
+        match script {
+            Script::Romaji => self.romaji.clone(),
+            Script::Hiragana => self.kana.clone(),
+        }
+    }
+}
+
+pub fn kana_to_hiragana(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            let u = c as u32;
+            if (0x30A1..=0x30F6).contains(&u) {
+                char::from_u32(u - 0x60).unwrap_or(c)
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// Standard Hepburn spellings take precedence over literal romanisation
+/// aliases from the table (the table maps `si` to `すぃ`/swi, but UTAU
+/// voicebanks named `si.wav` almost always mean `し`; likewise `ti`, `tu`,
+/// `fu`, `zi`, `di`, `du`, `wo`).
+const ROMAJI_OVERRIDES: &[(&str, &str)] = &[
+    ("si", "し"),
+    ("ti", "ち"),
+    ("tu", "つ"),
+    ("fu", "ふ"),
+    ("zi", "じ"),
+    ("di", "ぢ"),
+    ("du", "づ"),
+    ("wo", "を"),
+    // Hepburn `ja/ju/je/jo` are the common spellings of じゃ/じゅ/じぇ/じょ.
+    ("ja", "じゃ"),
+    ("ju", "じゅ"),
+    ("je", "じぇ"),
+    ("jo", "じょ"),
+];
+
+/// Preferred romaji spellings when converting kana to romaji.
+const KANA_OVERRIDES: &[(&str, &str)] = &[
+    ("し", "shi"),
+    ("ち", "chi"),
+    ("つ", "tsu"),
+    ("ふ", "fu"),
+    ("じ", "ji"),
+    ("ぢ", "di"),
+    ("づ", "du"),
+    ("を", "wo"),
+    ("じゃ", "ja"),
+    ("じゅ", "ju"),
+    ("じぇ", "je"),
+    ("じょ", "jo"),
+];
+
+fn romaji_to_kana(r: &str) -> Option<&'static str> {
+    if let Some((_, k)) = ROMAJI_OVERRIDES.iter().find(|(ro, _)| *ro == r) {
+        return Some(*k);
+    }
+    JP_MORA_TABLE
+        .iter()
+        .find(|(ro, _)| *ro == r)
+        .map(|(_, k)| *k)
+}
+
+fn kana_to_romaji(k: &str) -> Option<&'static str> {
+    let h = kana_to_hiragana(k);
+    if let Some((_, ro)) = KANA_OVERRIDES.iter().find(|(ka, _)| *ka == h) {
+        return Some(*ro);
+    }
+    JP_MORA_TABLE
+        .iter()
+        .find(|(_, ka)| kana_to_hiragana(ka) == h)
+        .map(|(ro, _)| *ro)
+}
+
+/// Convert a single vowel token (romaji `a/i/u/e/o` or kana `あ/い/う/え/お`,
+/// katakana accepted) to its romaji vowel.
+pub fn vowel_from_token(token: &str) -> Option<&'static str> {
+    let t = token.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if t.is_ascii() {
+        let l = t.to_ascii_lowercase();
+        return VOWELS.iter().copied().find(|v| *v == l);
+    }
+    let h = kana_to_hiragana(t);
+    let r = kana_to_romaji(&h)?;
+    VOWELS.iter().copied().find(|v| *v == r)
+}
+
+pub fn vowel_text(vowel: &str, script: Script) -> String {
+    match script {
+        Script::Romaji => vowel.to_string(),
+        Script::Hiragana => romaji_to_kana(vowel).unwrap_or(vowel).to_string(),
+    }
+}
+
+fn build_from_romaji(romaji: &str) -> Option<Mora> {
+    let kana = kana_to_hiragana(romaji_to_kana(romaji)?);
+    let (consonant, vowel) = if romaji == "n" {
+        ("n".to_string(), None)
+    } else {
+        let last = romaji.chars().last()?;
+        let last_s = last.to_string();
+        if !VOWELS.contains(&last_s.as_str()) {
+            return None;
+        }
+        let clen = romaji.len() - last.len_utf8();
+        (romaji[..clen].to_string(), Some(last_s))
+    };
+    Some(Mora {
+        romaji: romaji.to_string(),
+        kana: kana.to_string(),
+        consonant,
+        vowel,
+    })
+}
+
+/// Parse a `consonant vowel` pair (`k a`, `sh i`, `ky a`) into a mora while
+/// keeping the explicit consonant spelling for CVVC phoneme aliases.
+fn parse_consonant_vowel(c: &str, v: &str) -> Option<Mora> {
+    if c == "-" || vowel_from_token(c).is_some() {
+        return None;
+    }
+    if !c.chars().all(|ch| ch.is_ascii_alphabetic()) {
+        return None;
+    }
+    let c_low = c.to_ascii_lowercase();
+    let v_norm = vowel_from_token(v)?;
+    let romaji = format!("{}{}", c_low, v_norm);
+    let mut m = build_from_romaji(&romaji)?;
+    m.consonant = c_low;
+    m.vowel = Some(v_norm.to_string());
+    Some(m)
+}
+
+/// Parse a single Japanese mora from a romaji, hiragana/katakana or
+/// `consonant vowel` (CVVC phoneme) alias. VCV-shaped aliases such as
+/// `a ka`, `- か` or `a k a` are rejected by this function.
+pub fn parse_mora(alias: &str) -> Option<Mora> {
+    let alias = alias.trim();
+    if alias.is_empty() {
+        return None;
+    }
+    let tokens: Vec<&str> = alias.split_whitespace().collect();
+    match tokens.len() {
+        1 => {
+            let tok = tokens[0];
+            if tok.chars().all(|c| c.is_ascii_alphabetic()) {
+                let lower = tok.to_ascii_lowercase();
+                build_from_romaji(&lower)
+            } else {
+                let h = kana_to_hiragana(tok);
+                let r = kana_to_romaji(&h)?;
+                let mut m = build_from_romaji(r)?;
+                m.kana = h;
+                Some(m)
+            }
+        }
+        2 => parse_consonant_vowel(tokens[0], tokens[1]),
+        _ => None,
+    }
+}
+
+/// A VCV-shaped alias split into its preceding sound and current mora.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VcvAlias {
+    /// Canonical preceding sound: `-`, `n`, or a vowel (`a`/`i`/`u`/`e`/`o`).
+    pub prev: String,
+    pub mora: Mora,
+    /// True when the source used the 3-token phoneme form (`a k a`, `- k a`).
+    pub phoneme_form: bool,
+}
+
+/// Normalise a preceding-sound token used by VCV aliases: `-`, `n`, or a
+/// vowel written in romaji, hiragana, or katakana (`を` also counts as `o`
+/// when used as the preceding vowel).
+pub fn vcv_prev(token: &str) -> Option<String> {
+    let t = token.trim();
+    if t == "-" {
+        return Some("-".to_string());
+    }
+    if t.eq_ignore_ascii_case("n") || t == "ん" || t == "ン" {
+        return Some("n".to_string());
+    }
+    if t == "を" || t == "ヲ" {
+        return Some("o".to_string());
+    }
+    vowel_from_token(t).map(|v| v.to_string())
+}
+
+/// Parse a VCV-shaped alias into `(previous sound, current mora)`.
+///
+/// Accepted forms:
+/// - whitespace aliases: `a ka`, `- か`, `n ka`, `a k a`, `- k a`
+/// - filename separators: `a_ka`, `_ka` (`- ka`), `n_ka`, `a-ka`, `-ka`
+///
+/// Single CV aliases (`ka`, `k a`, `a -`) return `None`.
+pub fn parse_vcv_alias(alias: &str) -> Option<VcvAlias> {
+    let alias = alias.trim();
+    if alias.is_empty() {
+        return None;
+    }
+    let tokens: Vec<&str> = alias.split_whitespace().collect();
+    match tokens.len() {
+        2 => {
+            let prev = vcv_prev(tokens[0])?;
+            let mora = parse_mora(tokens[1])?;
+            Some(VcvAlias {
+                prev,
+                mora,
+                phoneme_form: false,
+            })
+        }
+        3 => {
+            let prev = vcv_prev(tokens[0])?;
+            let mora = parse_consonant_vowel(tokens[1], tokens[2])?;
+            Some(VcvAlias {
+                prev,
+                mora,
+                phoneme_form: true,
+            })
+        }
+        1 => {
+            let raw = tokens[0];
+            if let Some((left, right)) = raw.split_once('_') {
+                if right.is_empty() || right.contains('_') {
+                    return None;
+                }
+                let prev = if left.is_empty() {
+                    "-".to_string()
+                } else {
+                    vcv_prev(left)?
+                };
+                let mora = parse_mora(right)?;
+                return Some(VcvAlias {
+                    prev,
+                    mora,
+                    phoneme_form: false,
+                });
+            }
+            if let Some(rest) = raw.strip_prefix('-') {
+                if rest.is_empty() || rest.starts_with('-') {
+                    return None;
+                }
+                let mora = parse_mora(rest)?;
+                return Some(VcvAlias {
+                    prev: "-".to_string(),
+                    mora,
+                    phoneme_form: false,
+                });
+            }
+            if let Some((left, right)) = raw.split_once('-') {
+                if right.is_empty() || right.contains('-') {
+                    return None;
+                }
+                let prev = vcv_prev(left)?;
+                let mora = parse_mora(right)?;
+                return Some(VcvAlias {
+                    prev,
+                    mora,
+                    phoneme_form: false,
+                });
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+static JP_MORA_TABLE: &[(&str, &str)] = &[
+    ("a", "あ"),
+    ("i", "い"),
+    ("u", "う"),
+    ("e", "え"),
+    ("o", "お"),
+    ("n", "ん"),
+    ("ka", "か"),
+    ("ki", "き"),
+    ("ku", "く"),
+    ("ke", "け"),
+    ("ko", "こ"),
+    ("sa", "さ"),
+    ("si", "すぃ"),
+    ("su", "す"),
+    ("se", "せ"),
+    ("so", "そ"),
+    ("sha", "しゃ"),
+    ("shi", "し"),
+    ("shu", "しゅ"),
+    ("she", "しぇ"),
+    ("sho", "しょ"),
+    ("cha", "ちゃ"),
+    ("chi", "ち"),
+    ("chu", "ちゅ"),
+    ("che", "ちぇ"),
+    ("cho", "ちょ"),
+    ("tsa", "つぁ"),
+    ("tsi", "つぃ"),
+    ("tsu", "つ"),
+    ("tse", "つぇ"),
+    ("tso", "つょ"),
+    ("ta", "た"),
+    ("ti", "てぃ"),
+    ("tu", "てぅ"),
+    ("te", "て"),
+    ("to", "と"),
+    ("na", "な"),
+    ("ni", "に"),
+    ("nu", "ぬ"),
+    ("ne", "ね"),
+    ("no", "の"),
+    ("ha", "は"),
+    ("hi", "ひ"),
+    ("hu", "ふ"),
+    ("he", "へ"),
+    ("ho", "ほ"),
+    ("fa", "ふぁ"),
+    ("fi", "ふぃ"),
+    ("fu", "ふぅ"),
+    ("fe", "ふぇ"),
+    ("fo", "ふぉ"),
+    ("ma", "ま"),
+    ("mi", "み"),
+    ("mu", "む"),
+    ("me", "め"),
+    ("mo", "も"),
+    ("ya", "や"),
+    ("yi", "やぃ"),
+    ("yu", "ゆ"),
+    ("ye", "やぇ"),
+    ("yo", "よ"),
+    ("ra", "ら"),
+    ("ri", "り"),
+    ("ru", "る"),
+    ("re", "れ"),
+    ("ro", "ろ"),
+    ("la", "らぁ"),
+    ("li", "りぃ"),
+    ("lu", "るぅ"),
+    ("le", "れぇ"),
+    ("lo", "ろぉ"),
+    ("rra", "らら"),
+    ("rri", "りり"),
+    ("rru", "るる"),
+    ("rre", "れれ"),
+    ("rro", "ろろ"),
+    ("wa", "わ"),
+    ("wo", "を"),
+    ("wi", "うぃ"),
+    ("wu", "うぅ"),
+    ("we", "うぇ"),
+    ("ga", "が"),
+    ("gi", "ぎ"),
+    ("gu", "ぐ"),
+    ("ge", "げ"),
+    ("go", "ご"),
+    ("ja", "じぁ"),
+    ("ji", "じ"),
+    ("ju", "じぅ"),
+    ("je", "ぢぇ"),
+    ("jo", "じぉ"),
+    ("jya", "じゃ"),
+    ("jyi", "じぃ"),
+    ("jyu", "じゅ"),
+    ("jye", "じぇ"),
+    ("jyo", "じょ"),
+    ("za", "ざ"),
+    ("zi", "ずぃ"),
+    ("zu", "ず"),
+    ("ze", "ぜ"),
+    ("zo", "ぞ"),
+    ("da", "だ"),
+    ("di", "でぃ"),
+    ("du", "でぅ"),
+    ("de", "で"),
+    ("do", "ど"),
+    ("ba", "ば"),
+    ("bi", "び"),
+    ("bu", "ぶ"),
+    ("be", "べ"),
+    ("bo", "ぼ"),
+    ("va", "ヴぁ"),
+    ("vi", "ヴぃ"),
+    ("vu", "ヴ"),
+    ("ve", "ヴぇ"),
+    ("vo", "ヴぉ"),
+    ("pa", "ぱ"),
+    ("pi", "ぴ"),
+    ("pu", "ぷ"),
+    ("pe", "ぺ"),
+    ("po", "ぽ"),
+    ("kya", "きゃ"),
+    ("kyi", "きぃ"),
+    ("kyu", "きゅ"),
+    ("kye", "きぇ"),
+    ("kyo", "きょ"),
+    ("tya", "てゃ"),
+    ("tyi", "てぃ"),
+    ("tyu", "てゅ"),
+    ("tye", "てぃぇ"),
+    ("tyo", "てょ"),
+    ("nya", "にゃ"),
+    ("nyi", "にぃ"),
+    ("nyu", "にゅ"),
+    ("nye", "にぇ"),
+    ("nyo", "にょ"),
+    ("hya", "ひゃ"),
+    ("hyi", "ひぃ"),
+    ("hyu", "ひゅ"),
+    ("hye", "ひぇ"),
+    ("hyo", "ひょ"),
+    ("mya", "みゃ"),
+    ("myi", "みぃ"),
+    ("myu", "みゅ"),
+    ("mye", "みぇ"),
+    ("myo", "みょ"),
+    ("rya", "りゃ"),
+    ("ryi", "りぃ"),
+    ("ryu", "りゅ"),
+    ("rye", "りぇ"),
+    ("ryo", "りょ"),
+    ("rrya", "りりゃ"),
+    ("rryi", "りりぃ"),
+    ("rryu", "りりゅ"),
+    ("rrye", "りりぇ"),
+    ("rryo", "りりょ"),
+    ("gya", "ぎゃ"),
+    ("gyi", "ぎぃ"),
+    ("gyu", "ぎゅ"),
+    ("gye", "ぎぇ"),
+    ("gyo", "ぎょ"),
+    ("bya", "びゃ"),
+    ("byi", "びぃ"),
+    ("byu", "びゅ"),
+    ("bye", "びぇ"),
+    ("byo", "びょ"),
+    ("pya", "ぴゃ"),
+    ("pyi", "ぴぃ"),
+    ("pyu", "ぴゅ"),
+    ("pye", "ぴぇ"),
+    ("pyo", "ぴょ"),
+];
+
+/// Parse a multi-mora recording string separated by `-`, `_` or `/`, such as
+/// `ka-ki-ku-ke-ko-ka-N-ka`, `a_a_i_a_u`, `ka/ki/ku`, or `か-き-く`.
+///
+/// Returns `None` if the string does not contain one of those separators, has
+/// leading/trailing/empty segments, fewer than two moras, or if any segment
+/// is not a single valid mora token. Callers should check
+/// [`parse_vcv_alias`] as well so dedicated VCV entries such as `-ka` or
+/// `_shi` keep their VCV meaning.
+pub fn parse_mora_sequence(alias: &str) -> Option<Vec<Mora>> {
+    let trimmed = alias.trim();
+    let is_sep = |c: char| c == '-' || c == '_' || c == '/';
+    if !trimmed.contains(is_sep) || trimmed.starts_with(is_sep) || trimmed.ends_with(is_sep) {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed.split(is_sep).collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let mut moras = Vec::with_capacity(parts.len());
+    for part in parts {
+        let tok = part.trim();
+        if tok.is_empty() || tok.chars().any(char::is_whitespace) {
+            return None;
+        }
+        moras.push(parse_mora(tok)?);
+    }
+    Some(moras)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn is_vcv_shaped(alias: &str) -> bool {
+        parse_vcv_alias(alias).is_some()
+    }
+
+    #[test]
+    fn parses_romaji_kana_and_phoneme_mora() {
+        let ka = parse_mora("ka").unwrap();
+        assert_eq!(ka.kana, "か");
+        assert_eq!(ka.consonant, "k");
+        assert_eq!(ka.vowel(), Some("a"));
+        assert_eq!(parse_mora("か").unwrap().romaji, "ka");
+        assert_eq!(parse_mora("カ").unwrap().romaji, "ka");
+        assert_eq!(parse_mora("k a").unwrap().romaji, "ka");
+        assert_eq!(parse_mora("k あ").unwrap().kana, "か");
+        // `n` is both the moraic nasal (single token) and the consonant of
+        // the na-row (`n a` = な), while a VCV-shaped alias `n a` is parsed
+        // separately by parse_vcv_alias.
+        let na = parse_mora("n a").unwrap();
+        assert_eq!(na.romaji, "na");
+        assert_eq!(na.kana, "な");
+        assert_eq!(na.consonant, "n");
+        assert_eq!(na.vowel(), Some("a"));
+        assert_eq!(parse_mora("n あ").unwrap().kana, "な");
+        let sha = parse_mora("sha").unwrap();
+        assert_eq!(sha.consonant, "sh");
+        assert_eq!(sha.vowel(), Some("a"));
+        // Kunrei/nihon-shiki spellings used by UTAU voicebanks.
+        for (romaji, kana, cons) in [
+            ("si", "し", "s"),
+            ("shi", "し", "sh"),
+            ("ti", "ち", "t"),
+            ("tu", "つ", "t"),
+            ("fu", "ふ", "f"),
+            ("hu", "ふ", "h"),
+            ("zi", "じ", "z"),
+            ("di", "ぢ", "d"),
+            ("du", "づ", "d"),
+            ("wo", "を", "w"),
+        ] {
+            let m = parse_mora(romaji).unwrap_or_else(|| panic!("{} should parse", romaji));
+            assert_eq!(m.kana, kana, "{} kana", romaji);
+            assert_eq!(m.consonant, cons, "{} consonant", romaji);
+        }
+        assert_eq!(parse_mora("し").unwrap().romaji, "shi");
+        assert_eq!(parse_mora("ち").unwrap().romaji, "chi");
+        assert_eq!(parse_mora("つ").unwrap().romaji, "tsu");
+        assert_eq!(parse_mora("ふ").unwrap().romaji, "fu");
+        assert_eq!(parse_mora("を").unwrap().romaji, "wo");
+        for (romaji, kana, cons) in [
+            ("ja", "じゃ", "j"),
+            ("ju", "じゅ", "j"),
+            ("je", "じぇ", "j"),
+            ("jo", "じょ", "j"),
+        ] {
+            let m = parse_mora(romaji).unwrap_or_else(|| panic!("{} should parse", romaji));
+            assert_eq!(m.kana, kana, "{} kana", romaji);
+            assert_eq!(m.consonant, cons, "{} consonant", romaji);
+            let back = parse_mora(kana).unwrap_or_else(|| panic!("{} should parse", kana));
+            assert_eq!(back.romaji, romaji, "{} romaji", kana);
+        }
+        assert_eq!(parse_mora("ヴ").unwrap().kana, "ゔ");
+        assert_eq!(parse_mora("ゔ").unwrap().romaji, "vu");
+        let a = parse_mora("a").unwrap();
+        assert!(!a.has_consonant());
+        assert_eq!(a.kana, "あ");
+        let n = parse_mora("n").unwrap();
+        assert_eq!(n.kana, "ん");
+        assert!(n.vowel().is_none());
+        assert!(parse_mora("hello").is_none());
+        assert!(parse_mora("a ka").is_none());
+        assert!(parse_mora("- k").is_none());
+    }
+
+    #[test]
+    fn detects_vcv_shaped_and_vowel_tokens() {
+        assert!(is_vcv_shaped("a ka"));
+        assert!(is_vcv_shaped("- か"));
+        assert!(is_vcv_shaped("a k a"));
+        assert!(is_vcv_shaped("- k a"));
+        assert!(is_vcv_shaped("あ か"));
+        assert!(is_vcv_shaped("n ka"));
+        assert!(is_vcv_shaped("ん か"));
+        assert!(is_vcv_shaped("a_ka"));
+        assert!(is_vcv_shaped("_ka"));
+        assert!(is_vcv_shaped("n_ka"));
+        assert!(is_vcv_shaped("a-ka"));
+        assert!(is_vcv_shaped("-ka"));
+        assert!(!is_vcv_shaped("k a"));
+        assert!(!is_vcv_shaped("- k"));
+        assert!(!is_vcv_shaped("a -"));
+        assert!(!is_vcv_shaped("ka"));
+        assert!(!is_vcv_shaped("ka_"));
+        assert!(!is_vcv_shaped("_"));
+        assert!(!is_vcv_shaped("a__ka"));
+        assert!(!is_vcv_shaped("ka-a"));
+
+        let a_ka = parse_vcv_alias("a_ka").unwrap();
+        assert_eq!(a_ka.prev, "a");
+        assert_eq!(a_ka.mora.romaji, "ka");
+        assert_eq!(a_ka.mora.kana, "か");
+        assert!(!a_ka.phoneme_form);
+        let dash = parse_vcv_alias("-ka").unwrap();
+        assert_eq!(dash.prev, "-");
+        assert_eq!(dash.mora.romaji, "ka");
+        let under = parse_vcv_alias("_shi").unwrap();
+        assert_eq!(under.prev, "-");
+        assert_eq!(under.mora.kana, "し");
+        let n_ka = parse_vcv_alias("n_ka").unwrap();
+        assert_eq!(n_ka.prev, "n");
+        let kana = parse_vcv_alias("あ か").unwrap();
+        assert_eq!(kana.prev, "a");
+        assert_eq!(kana.mora.kana, "か");
+        assert!(!kana.phoneme_form);
+        let phon = parse_vcv_alias("a k a").unwrap();
+        assert_eq!(phon.prev, "a");
+        assert_eq!(phon.mora.romaji, "ka");
+        assert!(phon.phoneme_form);
+        let dash_phon = parse_vcv_alias("- k a").unwrap();
+        assert_eq!(dash_phon.prev, "-");
+        assert_eq!(dash_phon.mora.romaji, "ka");
+        assert!(dash_phon.phoneme_form);
+        let wo_prev = parse_vcv_alias("を か").unwrap();
+        assert_eq!(wo_prev.prev, "o");
+        let yoon = parse_vcv_alias("a_kyo").unwrap();
+        assert_eq!(yoon.mora.romaji, "kyo");
+        assert_eq!(yoon.mora.consonant, "ky");
+        assert_eq!(yoon.mora.kana, "きょ");
+        let n_prev = parse_vcv_alias("n ん").unwrap();
+        assert_eq!(n_prev.prev, "n");
+        assert_eq!(n_prev.mora.romaji, "n");
+        assert_eq!(vowel_from_token("a"), Some("a"));
+        assert_eq!(vowel_from_token("あ"), Some("a"));
+        assert_eq!(vowel_from_token("オ"), Some("o"));
+        assert_eq!(vowel_from_token("k"), None);
+        assert_eq!(vowel_text("e", Script::Hiragana), "え");
+        assert_eq!(vowel_text("e", Script::Romaji), "e");
+    }
+
+    #[test]
+    fn parses_hyphen_mora_sequences() {
+        let ka_seq = parse_mora_sequence("ka-ki-ku-ke-ko-ka-N-ka").unwrap();
+        let romas: Vec<&str> = ka_seq.iter().map(|m| m.romaji.as_str()).collect();
+        assert_eq!(romas, vec!["ka", "ki", "ku", "ke", "ko", "ka", "n", "ka"]);
+
+        let v_seq = parse_mora_sequence("a-a-i-a-u-a-e").unwrap();
+        assert_eq!(v_seq.len(), 7);
+        assert_eq!(v_seq[0].kana, "あ");
+        assert_eq!(v_seq[6].romaji, "e");
+
+        let kana_seq = parse_mora_sequence("か-き-く").unwrap();
+        let kana_romas: Vec<&str> = kana_seq.iter().map(|m| m.romaji.as_str()).collect();
+        assert_eq!(kana_romas, vec!["ka", "ki", "ku"]);
+
+        let under_seq = parse_mora_sequence("a_a_i_a_u").unwrap();
+        let under_romas: Vec<&str> = under_seq.iter().map(|m| m.romaji.as_str()).collect();
+        assert_eq!(under_romas, vec!["a", "a", "i", "a", "u"]);
+
+        let slash_seq = parse_mora_sequence("ka/ki/ku").unwrap();
+        assert_eq!(slash_seq.len(), 3);
+        assert_eq!(slash_seq[2].romaji, "ku");
+
+        let mixed_seq = parse_mora_sequence("ba_bi-bu/be").unwrap();
+        assert_eq!(mixed_seq.len(), 4);
+        assert_eq!(mixed_seq[3].kana, "べ");
+
+        assert_eq!(parse_mora_sequence("ka-ki").unwrap().len(), 2);
+        assert!(parse_mora_sequence("-ka").is_none());
+        assert!(parse_mora_sequence("_ka").is_none());
+        assert!(parse_mora_sequence("ka-").is_none());
+        assert!(parse_mora_sequence("ka_").is_none());
+        assert!(parse_mora_sequence("ka/").is_none());
+        assert!(parse_mora_sequence("ka--ki").is_none());
+        assert!(parse_mora_sequence("ka").is_none());
+        assert!(parse_mora_sequence("a k").is_none());
+        assert!(parse_mora_sequence("ka-badword").is_none());
+    }
+}

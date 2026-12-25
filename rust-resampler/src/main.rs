@@ -11,6 +11,8 @@ mod config;
 mod dsp;
 mod effects;
 mod flags;
+mod otogen;
+mod otogen_mora;
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -65,8 +67,8 @@ fn is_wavtool_call(argv: &[OsString]) -> bool {
 }
 
 /// Companion executable built from the fixed original C codebase. It handles
-/// the modes that are not implemented natively in Rust (wavtool, otogen,
-/// LLSM data-pack synthesis).
+/// the modes that are still delegated (wavtool and LLSM data-pack synthesis);
+/// otogen runs natively in Rust.
 fn find_core_exe() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("MORESAMPLER_CORE") {
         let p = PathBuf::from(p);
@@ -312,17 +314,17 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
         let forwarded: Vec<OsString> = argv[1..].to_vec();
-        return delegate_to_core(&forwarded, "otogen");
+        return otogen::run_cli(&forwarded, false);
     }
 
     // Single-argument invocations follow OpenMoresampler's mode detection:
-    // a directory means otogen (automatic oto.ini generation), anything else
-    // is treated as an LLSM/LMIX data pack to synthesize into output.wav.
-    // `argv` excludes the program name, so one positional arg is len == 1.
+    // a directory (or a folder dragged onto the executable) means native
+    // otogen (automatic oto.ini generation); anything else is treated as an
+    // LLSM/LMIX data pack to synthesize into output.wav.
     if argv.len() == 1 {
         let p = Path::new(&argv[0]);
         if p.is_dir() {
-            return delegate_to_core(&argv, "otogen");
+            return otogen::run_cli(&argv, true);
         }
         return delegate_to_core(&argv, "LLSM synthesis");
     }
@@ -330,7 +332,7 @@ fn main() -> ExitCode {
     // A directory as first argument with extra arguments is otogen with
     // options (e.g. `<voicebank_dir> --format romaji --yes`).
     if argv.len() >= 2 && Path::new(&argv[0]).is_dir() {
-        return delegate_to_core(&argv, "otogen");
+        return otogen::run_cli(&argv, false);
     }
 
     if argv.len() < 4 {

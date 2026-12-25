@@ -70,17 +70,27 @@ pub fn usage_text() -> &'static str {
        moresampler-rs <voicebank_dir> [otogen options]\n\
        moresampler-rs --otogen <voicebank_dir> [otogen options]\n\
        moresampler-rs otogen <voicebank_dir> [otogen options]\n\
-           Automatic oto.ini generation (delegated to companion moresampler-c.exe).\n\
-           Otogen options (non-interactive when any prompt option is given):\n\
-             --format hiragana|romaji|english|1|2|3\n\
-             --yes, -y                 accept defaults for all prompts\n\
-             --overwrite | --update    overwrite oto.ini (default) or update it\n\
-             --vcv [1..7] | --no-vcv   generate VCV entries (alias option)\n\
-             --cvvc [1..4] | --no-cvvc generate CVVC entries (default on, alias 1)\n\
-             --vcv-alias N | --cvvc-alias N\n\
-             --exclude | --no-exclude  exclude phoneme aliases if alternatives exist\n\
-             --rename | --no-rename    rename duplicated entry names\n\
-             --suffix TEXT             suffix inserted after all entries\n\
+           Automatic oto.ini generation (native Rust, no companion needed).\n\
+           Drop a folder onto moresampler-rs.exe or pass the folder path.\n\
+           Scans the folder recursively for .wav files, reads index.csv when\n\
+           present (wav_file,alias[,alias...]), ignores unrelated files, backs\n\
+           up an existing oto.ini to oto.ini.bak and writes oto.ini.\n\
+           Otogen auto-detects the likely bank type and alias script, then\n\
+           asks you to choose CV, VCV or CVVC before rendering oto.ini.\n\
+           Multi-mora names separated by \"-\", \"_\" or \"/\" are split into\n\
+           moras and rendered as CV, VCV or CVVC sequence entries.\n\
+           Otogen options (all optional; explicit flags skip the question):\n\
+             --type cv|vcv|cvvc|auto   render without asking; auto asks\n\
+             --format auto|hiragana|romaji|english|1|2|3   alias script\n\
+             --yes, -y                 do not ask; use CV and safe defaults\n\
+             --overwrite | --update    replace oto.ini or keep unrelated entries\n\
+             --vcv [1..7] | --no-vcv   VCV aliases and style (1-7)\n\
+             --cvvc [1..4] | --no-cvvc CVVC aliases and style (1-4)\n\
+             --vcv-alias N | --cvvc-alias N   style when combining both sets\n\
+             --exclude | --no-exclude  omit phoneme aliases when other forms exist\n\
+             --rename | --no-rename    rename duplicate aliases automatically\n\
+             --suffix TEXT             suffix appended to every alias\n\
+             --help, -h                show otogen help\n\
        moresampler-rs <file.llsm>\n\
            Synthesize an LLSM/LMIX data pack to output.wav (delegated).\n\
      \n\

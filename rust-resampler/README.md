@@ -7,13 +7,13 @@ The **moresampler-rs v1** release distributes only this Rust executable
 the release.
 
 `moresampler-rs.exe` also contains a mode dispatcher matching the original
-`detect_mode`: resampler and diagnostic modes run natively in Rust. Other
-modes (wavtool, otogen, LLSM data-pack synthesis) can be delegated to a
-companion C core executable `moresampler-c.exe` if one is placed next to it or
-pointed to by the `MORESAMPLER_CORE` environment variable. That companion is
-optional and is not bundled in the moresampler-rs release or this repository
-(there is no C source tree here); supply your own `moresampler-c.exe` if you
-need those modes.
+`detect_mode`: resampler, automatic `oto.ini` generation (native Rust otogen),
+and diagnostic modes run natively in Rust. The remaining modes (wavtool and
+LLSM data-pack synthesis) can be delegated to an optional companion C core
+executable `moresampler-c.exe` if one is placed next to it or pointed to by
+the `MORESAMPLER_CORE` environment variable. That companion is not bundled in
+the moresampler-rs release or this repository (there is no C source tree
+here); supply your own `moresampler-c.exe` if you need those two modes.
 
 ## Installation layout
 
@@ -31,8 +31,8 @@ The legacy 32-bit `Resamplers\moresampler.exe` is not modified.
 |---|---|---|
 | `moresampler-rs <in.wav> <out.wav> <pitch> <velocity> [flags] [offset_ms] [length_ms] ...` | Resampler | **Rust** (native engine) |
 | `moresampler-rs <out.wav> <in.wav> <offset_ms> <length\|@tempo+corr> <p1> ...` | Wavtool | `moresampler-c.exe` |
-| `moresampler-rs <voicebank_dir> [otogen options]` | Otogen: generate `oto.ini` | `moresampler-c.exe` |
-| `moresampler-rs --otogen <dir> [options]` / `moresampler-rs otogen <dir> [options]` | Otogen (explicit forms) | `moresampler-c.exe` |
+| `moresampler-rs <voicebank_dir> [otogen options]` | Otogen: generate `oto.ini` (also drag-and-drop a folder) | **Rust** (native engine) |
+| `moresampler-rs --otogen <dir> [options]` / `moresampler-rs otogen <dir> [options]` | Otogen (explicit forms) | **Rust** (native engine) |
 | `moresampler-rs <file.llsm\|*.llsm.tmp>` | Synthesize data pack → `output.wav` | `moresampler-c.exe` |
 | `moresampler-rs --help / --version / --selftest` | Help / version / DSP self-test | Rust |
 
@@ -42,45 +42,180 @@ optional next argument must be numeric or `LAST_NOTE` so numeric-pitch
 resampler calls stay on the Rust path. A resampler call with `out = nul` is an
 analysis-only call (no file written) and is still handled by Rust.
 
-## Otogen: automatic `oto.ini` generation (interactive and CLI)
+## Otogen: automatic `oto.ini` generation (native Rust)
 
-Otogen is the Lua 5.3 + HSMM program embedded in the C core. Running it
-**without options** keeps the original interactive prompts (format →
-overwrite? → VCV? → CVVC? → alias list → exclude? → rename? → suffix). When
-**any prompt-answering option** below is given, otogen runs fully
-non-interactively: unspecified prompts use safe defaults (romaji format,
-overwrite, CVVC enabled with alias 1, no VCV, no exclude/rename, empty suffix)
-and it never blocks waiting for keyboard input.
+Otogen is implemented natively in Rust (`src/otogen.rs` and
+`src/otogen_mora.rs`), so generating `oto.ini` does **not** need the companion
+C core. Drop a voicebank folder onto `moresampler-rs.exe` (Explorer passes the
+folder as the only argument), or call it from the command line:
 
-| Option | Meaning |
+- **Auto-detection + required CV / VCV / CVVC choice**: before rendering,
+  otogen inspects the bank (WAV names, `index.csv`, any existing `oto.ini`,
+  folder name) and shows the most likely oto.ini type and alias script, then
+  asks you to choose the type to render:
+
+  ```text
+  === moresampler-rs otogen: automatic oto.ini generation ===
+  Auto-detected bank type: CVVC (existing oto.ini uses CVVC-style aliases (- k, a k, a -, ...; 145 matches))
+  Choose the oto.ini type to render:
+    1) CV    - one alias per sample / per mora (e.g. ka, a)
+    2) VCV   - CV aliases + VCV aliases (e.g. - ka, a ka, i ka, ...)
+    3) CVVC  - CVVC aliases (e.g. ka, k a, a, - k, a -, ...)
+  Select 1/2/3 [3 = CVVC]:
+  ```
+
+  Enter `1`/`cv`, `2`/`vcv`, `3`/`cvvc`, `q` to cancel without touching
+  `oto.ini`, or press Enter to accept the auto-detected suggestion shown in
+  brackets. Closing stdin (EOF) without a choice cancels with an error and
+  leaves `oto.ini` unchanged, so scripts must pass `--type` (or `--yes`).
+  `--type cv|vcv|cvvc` (and the compatible `--vcv` / `--cvvc` flags) skip the
+  question; `--type auto` still asks. `--yes` skips all questions and renders
+  CV with safe defaults.
+- **Bank type auto-detection** (suggestion only; you still confirm the type):
+  - existing `oto.ini` aliases with CVVC shapes (`- k`, `k a`, `a k`, `a -`)
+    suggest **CVVC**; existing spaced VCV aliases (`- ka`, `a ka`, `n ka`)
+    suggest **VCV**;
+  - folder names mentioning `CVVC` / `VCV`, CVVC-shaped `index.csv` aliases,
+    and multi-mora sequence recordings with a moraic nasal (`N` / `n`) row
+    suggest **CVVC**;
+  - dedicated VCV-shaped files (`_ka`, `-ka`, `a ka`, `a k a`) and multi-mora
+    sequences without an `N` row suggest **VCV**;
+  - single-mora recordings suggest **CV**.
+- **Alias script auto-detection** (`--format auto`, the default): candidate
+  aliases from `index.csv`/WAV filenames plus aliases in an existing `oto.ini`
+  are counted. Kana aliases select **Hiragana** (VCV style 1, CVVC style 3);
+  otherwise **Romaji** / English-safe defaults are used (VCV style 2, CVVC
+  style 2). For hiragana continuous CVVC banks the redundant phoneme CV alias
+  (`k a`) is omitted automatically, giving the classic Japanese layout:
+  hiragana CV (`か`, `き`, ...), romaji boundaries (`- k`, `a k`, `a n`,
+  `n k`, `a -`) and `ん` for the nasal mora. `--format hiragana|romaji|english`
+  overrides the choice.
+- **Render types**:
+  - **CV**: one alias per sample from `index.csv` or the filename stem
+    (`ka`, `a`). A continuous multi-mora recording becomes one entry per mora
+    in recording order (aliases in the selected script; repeated moras keep
+    every occurrence).
+  - **VCV**: CV aliases plus VCV transition aliases for every preceding sound:
+    `-`, `a`, `i`, `u`, `e`, `o`, and the moraic nasal `n` (`- ka`, `a ka`,
+    ..., `n ka`; hiragana: `- か`, `あ か`, ..., `ん か`). Dedicated VCV
+    recordings with leading separators or space-separated aliases (`_ka`,
+    `-ka`, `a ka`, `a k a`, `- か`, `n ka`, ...) become one normalized alias
+    in the selected style (for example `_ka.wav` → `- ka` or `- か`; style 7
+    gives `あ か`, `a ka`, `a k a`) instead of being expanded into every
+    preceding sound. A multi-mora sequence (`ka-ki-ku-ke`, `a_a_i_a_u`,
+    `ka/ki/ku`, ...) emits sequential VCV entries (`- か`, `あ き`, `い く`,
+    `う け`) plus a trailing release (`e -` style boundary) for the last mora.
+  - **CVVC**: CVVC-style alias set: combined aliases (`ka` / `か`), phoneme
+    boundaries (`k a`), initial consonant aliases (`- k`), standalone vowel
+    aliases (`a` / `あ`, owned by the vowel-only recording when one exists),
+    and trailing vowel boundaries (`a -`). The な-row works as expected
+    (`na` → `na`, `n a`, `- n`, `a -`); an index alias `n a` is treated as
+    な in CVVC mode but as the ん→あ VCV transition in VCV mode. Dedicated
+    VCV recordings keep one normalized VCV alias in CVVC mode as well. For a
+    multi-mora sequence, CVVC emits the classic continuous-bank layout: initial
+    onset (`- k`, or `- a` for vowel-initial), one CV alias per mora, inter-mora
+    transitions (`a k`, `i k`, ..., `a n`, `n k`, always romaji/phoneme), and
+    the final trailing alias (`a -`, `n -`, `e -`).
+  - **Continuous multi-mora recordings**: `-`, `_` and `/` are treated as mora
+    separators, e.g. `ka-ki-ku-ke-ko-ka-N-ka.wav`, `a_a_i_a_u.wav`,
+    `ka/ki/ku.wav`, or `index.csv` aliases like `ta/ti/tu`. Each token must be
+    one valid Japanese mora; mixed separators (`ba_bi-bu/be`) are accepted.
+    Sequence entries are written in chronological order and repeated aliases
+    (`か` appearing several times in one WAV) are preserved. Leading
+    separators (`_ka`, `-ka`) are not sequences and remain dedicated VCV
+    entries.
+  - Using `--vcv` and `--cvvc` together renders both generated alias sets
+    (`VCV+CVVC`); exact duplicate entries are emitted once.
+- **Alias styles**: VCV styles `1..7` = Hiragana, Romaji, Phonemes,
+  Phonemes+Romaji, Hiragana+Romaji, Hiragana+Phonemes, All; CVVC styles
+  `1..4` = Phonemes, Phonemes+Romaji, Phonemes+Hiragana, All. Defaults follow
+  the resolved `--format`: auto-detected/selected hiragana gives VCV style 1 /
+  CVVC style 3, romaji gives VCV style 2 / CVVC style 2, english gives VCV
+  style 2 / CVVC style 1. `--exclude` omits phoneme aliases when a
+  hiragana/romaji alternative exists; hiragana continuous CVVC banks do this
+  automatically for CV aliases unless a CVVC style was set explicitly.
+- **Japanese mora conversion**: romanized, hiragana, and katakana names and
+  aliases are converted using an embedded standard mora table (172 entries),
+  including kunrei spellings used by UTAU voicebanks (`si`→し, `ti`→ち,
+  `tu`→つ, `fu`→ふ, `zi`→じ, `di`→ぢ, `du`→づ, `wo`→を, `hu`→ふ),
+  Hepburn yoon (`ja`→じゃ, `ju`→じゅ, `je`→じぇ, `jo`→じょ), the moraic
+  nasal (`n`→ん), and Hepburn defaults for kana→romaji (`し`→shi, `ち`→chi,
+  `つ`→tsu, `ふ`→fu, `じゃ`→ja, `じゅ`→ju, `じぇ`→je, `じょ`→jo).
+  `--format hiragana` converts single-token romaji aliases to kana and
+  `--format romaji` converts kana aliases to romaji; multi-token index
+  aliases such as `k a` are kept verbatim in CV mode. Unknown or
+  non-Japanese aliases fall back to the base alias only.
+- **Recursive WAV discovery**: walks the target folder and its subfolders for
+  `.wav` files (case-insensitive extension). Hidden folders, symlinks,
+  `__MACOSX`, and all unrelated files (`.txt`, `.jpg`, `.zip`, existing
+  `oto.ini`/`oto.ini.bak`, etc.) are ignored automatically. Unreadable, empty,
+  or corrupt `.wav` files are skipped with a warning instead of aborting.
+- **`index.csv` support**: if `index.csv` (case-insensitive) exists in the
+  voicebank root, lines are read as `wav_filename,alias[,alias2...]`. Quoted
+  fields, UTF-8 (with or without BOM), UTF-16 BOM, and legacy Windows ANSI
+  text are supported; blank lines and lines starting with `#` or `//` are
+  ignored. Missing/malformed entries are skipped with a warning. WAV files
+  listed in `index.csv` use the listed aliases (multiple aliases may point to
+  the same WAV); WAV files not listed still get an automatic alias from their
+  filename stem.
+- **Timing analysis**: each WAV is analyzed with a 2 ms RMS envelope (active
+  region) and the core YIN pitch tracker (stable voiced onset). The result is
+  a standard UTAU entry `file=alias,offset,consonant,cutoff,preutterance,overlap`:
+  - `offset` trims leading silence with an 8 ms pre-roll;
+  - `cutoff` is the distance trimmed from the **end** of the WAV (trailing
+    silence minus a 15 ms pad), clamped so the entry stays playable;
+  - for consonant+voiced samples, `preutterance` follows the detected voiced
+    onset and `consonant` adds a vowel body region while `overlap` tracks the
+    preutterance; vowel-only samples use safe defaults;
+  - CVVC aliases use separate timing for the full sample (`ka`, `k a`), the
+    consonant-only boundary (`- k`), and the vowel region (`a`, `a -`);
+  - continuous multi-mora samples are divided uniformly across the active
+    region, with internal boundaries snapped to nearby smoothed RMS dips, and
+    each mora/onset/transition/trailing alias gets its own timing slice.
+  This is a lightweight self-contained analyzer, not the original HSMM/G2P
+  forced-alignment model.
+- **Safe output**: an existing `oto.ini` is backed up to `oto.ini.bak` before
+  writing. Duplicate aliases outside sequences are renamed with `_2`, `_3`, ...
+  automatically; repeated moras inside a continuous sequence keep their
+  duplicate alias names because each occurrence has its own offset.
+  `--update` preserves existing entries whose WAV files are not regenerated.
+- **Drag-and-drop feedback**: when launched by dropping a folder onto the
+  executable in Windows Explorer, a message box reports the result (or the
+  error). Set `MORESAMPLER_NO_GUI=1` to suppress it.
+
+| Option | Behaviour in the native Rust otogen |
 |---|---|
-| `--format hiragana\|romaji\|english\|1\|2\|3` | Input filename format (3 = arpasing) |
-| `--yes`, `-y` | Accept defaults for all prompts |
-| `--overwrite` / `--update` | Overwrite `oto.ini` (default) or update an existing `oto.ini` |
-| `--vcv [1..7]` / `--no-vcv` | Enable VCV (with alias-list choice) / disable VCV |
-| `--cvvc [1..4]` / `--no-cvvc` | Enable CVVC (default on, alias 1) / disable CVVC |
-| `--vcv-alias N`, `--cvvc-alias N` | Choose the VCV (1-7) / CVVC (1-4) alias list directly |
-| `--exclude` / `--no-exclude` | Exclude phoneme aliases when alternatives exist |
-| `--rename` / `--no-rename` | Rename duplicate entry names |
-| `--suffix TEXT` | Suffix appended to all entries |
+| `--type cv\|vcv\|cvvc\|auto` (also `--oto-type`) | Render the selected oto.ini type without asking; `auto` keeps auto-detection but still asks |
+| `--format auto\|hiragana\|romaji\|english\|1\|2\|3` | Alias script for base aliases and default styles; `auto` (default) detects the script from index/filenames/existing oto.ini; hiragana/romaji convert single-token aliases |
+| `--yes`, `-y` | Skip all questions; use CV and safe defaults |
+| `--overwrite` / `--update` | Replace `oto.ini` (default) or preserve entries for files not regenerated |
+| `--vcv [1..7]` / `--no-vcv` | Generate VCV aliases with style 1–7 (or disable VCV) |
+| `--cvvc [1..4]` / `--no-cvvc` | Generate CVVC aliases with style 1–4 (or disable CVVC) |
+| `--vcv-alias N`, `--cvvc-alias N` | Explicit alias style (VCV 1–7, CVVC 1–4) |
+| `--exclude` / `--no-exclude` | Omit phoneme CVVC aliases when hiragana/romaji alternatives exist |
+| `--rename` / `--no-rename` | Accepted (duplicate aliases are always made unique) |
+| `--suffix TEXT` | Suffix appended to every generated alias |
 | `--help`, `-h` | Show otogen help |
 
 Both `--option value` and `--option=value` (for example `--format=romaji`,
 `--suffix=_soft`) are accepted. Invalid options print an error and exit with
-code 1. If `oto.ini` already exists, the old file is saved as `oto.ini.bak`
-before writing.
+code 1.
 
 ```powershell
-# Interactive (same as the original)
+# Drag a folder onto moresampler-rs.exe, or run:
+# (auto-detects bank type/script, then asks CV / VCV / CVVC before rendering)
 moresampler-rs.exe "D:\voicebank"
 
-# Scripted: romaji, CVVC alias 1, overwrite (backs up oto.ini as oto.ini.bak)
-moresampler-rs.exe "D:\voicebank" --format romaji --yes
+# Scripted: render VCV romaji and overwrite oto.ini (backup -> oto.ini.bak)
+moresampler-rs.exe "D:\voicebank" --type vcv --yes
 
-# VCV + CVVC, exclude aliases, suffix _v2
-moresampler-rs.exe "D:\voicebank" --format=romaji --vcv 2 --cvvc 1 --exclude --suffix _v2 --yes
+# Render CVVC hiragana + phonemes, excluding redundant phoneme aliases
+moresampler-rs.exe "D:\voicebank" --type cvvc --format hiragana --exclude --yes
 
-# Update an existing oto.ini
+# VCV with hiragana + romaji aliases (style 5), suffix every alias with _v2
+moresampler-rs.exe "D:\voicebank" --vcv 5 --suffix _v2 --yes
+
+# Update an existing oto.ini, keeping entries for files no longer present
 moresampler-rs.exe --otogen "D:\voicebank" --update --yes
 ```
 
@@ -182,7 +317,7 @@ comments:
 ```powershell
 # Rust (requires Rust MSVC; tested with Rust 1.100.1)
 cd rust-resampler
-cargo test            # 25 unit tests (parser, FFT, flags, OLA, energy direction, ...)
+cargo test            # 37 unit tests (parser, FFT, flags, OLA, otogen, mora table, ...)
 cargo build --release # target\release\moresampler-rs.exe
 .\target\release\moresampler-rs.exe --selftest
 ```
@@ -199,6 +334,8 @@ included, and there is no C source or CMake build here.
 | `src/args.rs` | UTAU-style argument parsing, note names (C4, Db4, A#3, F#1...), Hz pitch, pitch-bend decoding (`#n#`, `A+`, `B/`, `-`...) |
 | `src/flags.rs` | Flag table compatible with `flag.c` (g, t, Y, e, b, A, P, u, Mt, Mb, Md, Mm, Ms, ME, Mo, Mr, MC, MG, MD, _m, Me, _f, _o, _s, Mp) + OpenUtau `B`/`H` + meta flags `M<n>` |
 | `src/config.rs` | Loads `moreconfig.txt` next to the executable (global) and in the voicebank directory |
+| `src/otogen.rs` | Native Rust otogen: CV/VCV/CVVC prompt and rendering, recursive WAV scan, `index.csv` parsing, timing analysis, backup, drag-and-drop message box |
+| `src/otogen_mora.rs` | Japanese mora table and helpers: kana/romaji conversion, kunrei spellings, VCV/CVVC token parsing |
 | `src/audio.rs` | WAV/AIFF reading and writing, cubic interpolation, sinc resampling |
 | `src/dsp.rs` | YIN F0 analysis, time mapping, TD-PSOLA, formant/gender warp, gain/normalisation |
 | `src/effects.rs` | FFT/STFT, biquads, flag effects (`Mt`, `Mo`, `Mr`, `ME`, `Mm`, `Mb`, `MC`, `Md`, `b`, `A`, `Ms`, `MG`, `MD`, `B`, `H`), OLA growl/distortion |
@@ -216,8 +353,9 @@ included, and there is no C source or CMake build here.
 - **C core wavtool**: verified single-note and multi-note chain calls (mixing
   raw WAV and `.llsm.tmp` data packs), `@tempo+corr` length expressions, and
   presamp-style calls (append mode, growing the pack across two calls).
-- **C core otogen**: generated `oto.ini` for a 20-file test voicebank (romaji,
-  CVVC) in ~5-10 s; verified combinations of
+- **C core otogen (reference only; the shipped otogen is native Rust)**:
+  generated `oto.ini` for a 20-file test voicebank (romaji, CVVC) in ~5-10 s;
+  verified combinations of
   `--format/--yes/--vcv/--cvvc/--exclude/--rename/--suffix/--update/--overwrite`,
   `oto.ini.bak` backups, and dispatch through `moresampler-rs.exe` (all three
   forms: `<dir>`, `--otogen <dir>`, `otogen <dir>`).
@@ -237,9 +375,30 @@ included, and there is no C source or CMake build here.
     1411 (C: ×1.008, 949);
   - `B+80` (OpenUtau): +5.4/+3.9 dB at 7–16 kHz; `H+80`: −12/−15.6 dB at
     4.5–16 kHz, RMS ×0.923.
-- **Tests**: `cargo test` 25/25 pass; `--selftest` passes; the 33-flag probe
-  against the C core reports 31/31 flag cases OK; previously run installed
-  end-to-end and otogen CLI regression suites (17/17 and 10/10) passed.
+- **Native Rust otogen (v1.2.0)**: verified on synthetic CV banks with nested
+  WAVs, `index.csv`, unrelated/corrupt files, existing `oto.ini` backups, and
+  piped interactive choices. CV, VCV (`- ka`, `a ka`, `n ka`, ...), CVVC
+  (`ka`, `k a`, `a`, `- k`, `a -`, `na`, `n a`, `- n`), dedicated VCV files
+  (`_shi`, `-ka`, `a ka`, `a k a`), continuous multi-mora sequences with `-`,
+  `_` and `/` separators (`ka-ki-ku-ke-ko-ka-N-ka.wav`, `a_a_i_a_u.wav`,
+  `ka/ki/ku.wav`, `index.csv` alias `ta/ti/tu`), hiragana/romaji/phoneme
+  styles, `--format` conversion (`si`→し, `し`→shi, `ja`→じゃ, `じゃ`→ja),
+  `--exclude`, `--update`, `--suffix`, and cutoff/onset timing checks all pass.
+- **Real continuous-bank check**: a temp copy of a 34-file hiragana CVVC
+  continuous voicebank was rendered in CVVC mode (`--type cvvc`/piped `3`):
+  auto-detection reported CVVC + Hiragana, 522 entries were written, repeated
+  moras were preserved (`か` ×3 in `ka-ki-ku-ke-ko-ka-N-ka.wav`), and the
+  structure matched a known-good CVVC `oto.ini` (`- k`, `か`, `a k`, `き`, ...,
+  `a n`, `ん`, `n k`, `a -`; `- a`, `あ`, `a a`, ..., `e -`). CV and VCV
+  selections and cancel/EOF safety were also verified on that copy.
+- **Tests**: `cargo test` 41/41 pass; `--selftest` passes; the 33-flag probe
+  against the C core reports 31/31 flag cases OK; native otogen end-to-end
+  checks cover CV/VCV/CVVC rendering, multi-mora sequence parsing/timing,
+  bank-type and script auto-detection, prompt selection through piped stdin,
+  cancel/EOF safety, recursive WAV scanning, `index.csv` aliases,
+  unrelated-file skipping, `oto.ini.bak` backup, `--update`/`--suffix`,
+  corrupt/missing entry handling, and the no-companion-core error path for
+  wavtool/LLSM.
 
 ## Limitations
 
@@ -259,7 +418,15 @@ included, and there is no C source or CMake build here.
   Wavtool still works with the Rust resampler (analyzing the WAV directly,
   slower than reading a pack).
 - The `nul` resampler mode writes no file (analysis only).
-- Otogen without arguments remains interactive like the original; use the
-  command-line options above for automation.
+- Native Rust otogen is a lightweight analyzer (RMS envelope + YIN voiced
+  onset) and expands Japanese mora aliases from filename stems / `index.csv`.
+  It does not reproduce the original C core's HSMM/G2P forced alignment, so
+  timing values are estimates (continuous recordings are split by uniform
+  beats snapped to RMS dips) and non-Japanese aliases receive base entries
+  only. English banks are passed through without VCV/CVVC expansion.
+  Auto-detection is heuristic and only suggests the bank type/script; the
+  user still selects CV, VCV or CVVC before anything is written.
+- Wavtool and LLSM data-pack synthesis still require an optional separately
+  supplied `moresampler-c.exe`; otogen, resampler, and diagnostics do not.
 - No C/C++ source or binary component is included in this repository; the
   crate is pure Rust.
