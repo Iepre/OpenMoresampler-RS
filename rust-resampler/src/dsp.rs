@@ -58,6 +58,17 @@ impl Analysis {
 /// Estimate the F0 contour of a mono signal using a YIN-style difference
 /// function on a decimated (~11 kHz) copy of the signal.
 pub fn analyze(x: &[f32], fs: u32, fmin: f32, fmax: f32) -> Analysis {
+    analyze_impl(x, fs, fmin, fmax, false)
+}
+
+/// Classic v1.1 F0 analysis (original RMS gate, no extra gap bridging or
+/// single-frame spike removal). Otogen uses this for single-pass (low)
+/// effort so its base timing stays byte-identical to the classic release.
+pub fn analyze_classic(x: &[f32], fs: u32, fmin: f32, fmax: f32) -> Analysis {
+    analyze_impl(x, fs, fmin, fmax, true)
+}
+
+fn analyze_impl(x: &[f32], fs: u32, fmin: f32, fmax: f32, classic: bool) -> Analysis {
     let hop = {
         let target = fs as f32 * 0.005;
         let mut h = 2usize;
@@ -89,7 +100,11 @@ pub fn analyze(x: &[f32], fs: u32, fmin: f32, fmax: f32) -> Analysis {
     if g_rms < 1.0e-4 {
         return blank();
     }
-    let rms_thr = (g_rms * 0.02).clamp(0.0006, 0.008);
+    let rms_thr = if classic {
+        (g_rms * 0.02).clamp(0.0006, 0.008)
+    } else {
+        (g_rms * 0.02).clamp(0.00005, 0.008)
+    };
 
     // Anti-aliased box decimation.
     let d = ((fs as f32 / 11025.0).round() as usize).max(1);
@@ -257,7 +272,8 @@ pub fn analyze(x: &[f32], fs: u32, fmin: f32, fmax: f32) -> Analysis {
         f0c[i] = v;
     }
 
-    // 2) Bridge very short unvoiced dropouts inside voiced stretches.
+    // 2) Bridge short unvoiced dropouts inside voiced stretches to prevent
+    //    audible voiced/unvoiced fluttering on sustained or breathy vowels.
     let mut i = 0usize;
     while i < nframes {
         if f0c[i] > 0.0 {
@@ -270,17 +286,45 @@ pub fn analyze(x: &[f32], fs: u32, fmin: f32, fmax: f32) -> Analysis {
         }
         let ge = i;
         let gap = ge - gs;
-        if gap <= 2 && gs > 0 && ge < nframes {
+        // Classic analysis only bridged 1-2 frame dropouts; the improved
+        // synthesis path also bridges 3-4 frame gaps with a tight pitch ratio.
+        let (max_gap, max_ratio) = if classic {
+            (2usize, 1.6f32)
+        } else if gap <= 2 {
+            (2usize, 1.6f32)
+        } else {
+            (4usize, 1.35f32)
+        };
+        if gap <= max_gap && gs > 0 && ge < nframes {
             let left = f0c[gs - 1];
             let right = f0c[ge];
             if left > 0.0 && right > 0.0 {
                 let ratio = (left / right).max(right / left);
-                if ratio < 1.6 {
+                if ratio < max_ratio {
                     for k in gs..ge {
                         let frac = (k - gs + 1) as f32 / (gap + 1) as f32;
                         f0c[k] = left * (right / left).powf(frac);
                     }
                 }
+            }
+        }
+    }
+
+    // 2b) Drop isolated 1-frame voiced spikes inside unvoiced consonants so
+    //     they do not trigger spurious tonal blips at note attacks.
+    if !classic {
+        let mut i = 0usize;
+        while i < nframes {
+            if f0c[i] <= 0.0 {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < nframes && f0c[i] > 0.0 {
+                i += 1;
+            }
+            if i - start < 2 {
+                f0c[start] = 0.0;
             }
         }
     }
@@ -451,7 +495,7 @@ impl TimeMap {
                 }
                 let u = (t - *stretch).max(0.0);
                 let k = (u / *leftover).floor() as i64;
-                let phase = (u - k as f64 * *leftover).clamp(0.0, 1.0);
+                let phase = (u - k as f64 * *leftover).clamp(0.0, *leftover);
                 let frac = phase / *leftover;
                 if k & 1 == 0 {
                     left + (right - left) * frac
@@ -645,7 +689,29 @@ fn nearest_mark(marks: &[f64], target: f64) -> Option<f64> {
     Some(best)
 }
 
+/// Parabolic sub-sample peak refinement around `idx`.
+#[inline]
+fn refine_peak_pos(x: &[f32], idx: isize, positive: bool) -> f64 {
+    let m = idx as f64;
+    if idx <= 0 || (idx + 1) as usize >= x.len() {
+        return m;
+    }
+    let s = if positive { 1.0f64 } else { -1.0f64 };
+    let y0 = x[(idx - 1) as usize] as f64 * s;
+    let y1 = x[idx as usize] as f64 * s;
+    let y2 = x[(idx + 1) as usize] as f64 * s;
+    let denom = y0 - 2.0 * y1 + y2;
+    if denom.abs() > 1.0e-9 && denom < 0.0 {
+        let delta = (0.5 * (y0 - y2) / denom).clamp(-0.5, 0.5);
+        m + delta
+    } else {
+        m
+    }
+}
+
 /// Find pitch marks at waveform extrema one period apart in voiced regions.
+/// Polarity is chosen per voiced segment and marks are refined to sub-sample
+/// precision so consecutive grains stay phase-aligned across vowels.
 fn build_marks(x: &[f32], a: &Analysis) -> Vec<f64> {
     let fs = a.fs as f64;
     let hop = a.hop;
@@ -654,13 +720,6 @@ fn build_marks(x: &[f32], a: &Analysis) -> Vec<f64> {
     if n <= 0 || a.f0.is_empty() {
         return marks;
     }
-    // Choose a consistent peak polarity for the whole file.
-    let mut skew = 0.0f64;
-    for &v in x {
-        let v = v as f64;
-        skew += v * v * v;
-    }
-    let positive = skew >= 0.0;
 
     let nfrm = a.f0.len();
     let mut i = 0usize;
@@ -676,8 +735,36 @@ fn build_marks(x: &[f32], a: &Analysis) -> Vec<f64> {
         let end = i;
         let t0 = start as f64 * hop as f64 / fs;
         let t1 = end as f64 * hop as f64 / fs;
+
+        // Lock polarity per voiced segment using cubic energy (skew).
+        let s0 = ((t0 * fs).round() as isize).clamp(0, n - 1) as usize;
+        let s1 = ((t1 * fs).round() as isize).clamp(s0 as isize, n - 1) as usize;
+        let mut skew = 0.0f64;
+        for &v in &x[s0..s1] {
+            let vf = v as f64;
+            skew += vf * vf * vf;
+        }
+        let positive = skew >= 0.0;
+
+        // Anchor the first mark on the strongest peak inside the first period.
         let f_start = a.f0[start].max(20.0) as f64;
-        let mut t = t0 + 0.5 / f_start;
+        let first_period = fs / f_start;
+        let search_end = (s0 as f64 + first_period).round() as isize;
+        let mut init_idx = s0 as isize;
+        let mut init_val = f64::NEG_INFINITY;
+        let hi = search_end.min(n - 1).min(s1 as isize);
+        for idx in (s0 as isize)..=hi {
+            let v = x[idx as usize] as f64;
+            let val = if positive { v } else { -v };
+            if val > init_val {
+                init_val = val;
+                init_idx = idx;
+            }
+        }
+        let init_m = refine_peak_pos(x, init_idx, positive);
+        marks.push(init_m);
+        let mut t = (init_m + first_period) / fs;
+
         let mut guard = 0usize;
         while t < t1 && guard < 200_000 {
             guard += 1;
@@ -687,8 +774,9 @@ fn build_marks(x: &[f32], a: &Analysis) -> Vec<f64> {
             let period = fs / f;
             let pred = (t * fs).round() as isize;
             let rad = (0.30 * period).round() as isize;
+            let inv_rad = 1.0 / (rad.max(1) as f64);
             let mut best_idx = pred;
-            let mut best_val = f64::NEG_INFINITY;
+            let mut best_score = f64::NEG_INFINITY;
             for j in -rad..=rad {
                 let idx = pred + j;
                 if idx < 0 || idx >= n {
@@ -696,12 +784,17 @@ fn build_marks(x: &[f32], a: &Analysis) -> Vec<f64> {
                 }
                 let v = x[idx as usize] as f64;
                 let val = if positive { v } else { -v };
-                if val > best_val {
-                    best_val = val;
+                // Gentle preference for proximity to the predicted period so
+                // double-peaked vowels do not jump between primary and
+                // secondary glottal peaks.
+                let rel = j as f64 * inv_rad;
+                let score = val * (1.0 - 0.18 * rel * rel);
+                if score > best_score {
+                    best_score = score;
                     best_idx = idx;
                 }
             }
-            let m = best_idx as f64;
+            let m = refine_peak_pos(x, best_idx, positive);
             let ok = best_idx >= 0
                 && (best_idx as usize) < x.len()
                 && marks.last().map_or(true, |&last| m > last + 0.35 * period);
@@ -776,6 +869,7 @@ fn add_unvoiced_grain(
     center: isize,
     src_center: f64,
     half: f32,
+    weight: f32,
 ) {
     let limit = wsum.len() as isize;
     let h_i = half.ceil() as isize;
@@ -786,7 +880,7 @@ fn add_unvoiced_grain(
             continue;
         }
         let kf = k as f32;
-        let w = 0.5 * (1.0 + (PI * kf * inv_h).cos());
+        let w = 0.5 * (1.0 + (PI * kf * inv_h).cos()) * weight;
         if w <= 0.0 {
             continue;
         }
@@ -879,15 +973,12 @@ pub fn synthesize(
         let (srcf0, f0o) = ctx.target_f0(t);
         let center = pos.round() as isize;
         if srcf0 > 0.0 && f0o > 0.0 && !marks.is_empty() {
-            let t_src = fs as f32 / srcf0;
             let t_out = (fs as f32 / f0o).max(4.0);
-            // Grain window half-width:
-            //  - pitch up (T_out <= T_src): T_out gives 50 % overlap (COLA)
-            //    and a clean periodisation at the target period.
-            //  - pitch down (T_out > T_src): T_src keeps the grain centred on
-            //    a single source pitch mark so that adjacent source periods
-            //    do not leak the original pitch back into the output.
-            let half = if t_out <= t_src { t_out } else { t_src }.clamp(8.0, 16384.0);
+            // Exact Hann COLA half-width = target period `t_out` for both up
+            // and down pitch shifts. Using `min(t_out, t_src)` on downward
+            // shifts left <50 % overlap and silent gaps when `t_out >= 2*t_src`,
+            // causing choppy/buzzy audio and amplitude modulation.
+            let half = t_out.clamp(8.0, 16384.0);
             if let Some(mark) = nearest_mark(&marks, s * fs_f) {
                 add_voiced_grain(&mut yv, &mut wsum, x, center, mark, half, formant, 1.0);
                 voiced_grains += 1;
@@ -900,19 +991,24 @@ pub fn synthesize(
                     center,
                     s * fs_f,
                     half_u * 0.5,
+                    1.0,
                 );
             }
             pos += t_out as f64;
         } else {
-            add_unvoiced_grain(&mut yn, &mut wsum, x, center, s * fs_f, half_u);
+            // Weight 0.5 matches the voiced COLA sum (~1.0) because `half_u`
+            // is 2 * `hop_u` (4-grain Hann overlap sums to 2.0 unweighted).
+            // Matching weights prevents a level dip right at consonant->vowel joins.
+            add_unvoiced_grain(&mut yn, &mut wsum, x, center, s * fs_f, half_u, 0.5);
             pos += hop_u as f64;
         }
     }
 
-    // Normalise overlapping windows. A small floor avoids extreme gains where
-    // Hann windows only touch (boundaries, large downward pitch shifts).
+    // Normalise overlapping windows. Both voiced and unvoiced grains satisfy
+    // exact COLA (`wsum == 1.0`) inside active audio; the floor only protects
+    // the single-grain edges at t = 0 and t = active_len.
     for i in 0..active_len {
-        let d = wsum[i].max(0.25);
+        let d = wsum[i].max(0.5);
         yv[i] /= d;
         yn[i] /= d;
     }
@@ -950,18 +1046,21 @@ pub fn apply_gain(
     }
     let mut gain = 1.0f32;
     if cfg.synthesis_utau_style_normalization != 0 {
-        // Only normalise when the result actually contains voiced material.
-        if res.voiced_grains > 4 {
-            let y = &res.samples;
-            // Find the strongest short frame and use its peak as reference.
-            let win = ((fs as f32 * 0.012) as usize).max(64);
+        // Measure the peak from the voiced component only (mirroring C
+        // `lmix_normalize_data`, which synthesizes the strongest voiced frame's
+        // harmonics instead of measuring mixed noise + consonant bursts).
+        let n = res.active_len.min(res.voiced.len()).min(res.noise.len());
+        if n > 0 && res.voiced_grains > 2 {
+            let yv = &res.voiced[..n];
+            let yn = &res.noise[..n];
+            let win = ((fs as f32 * 0.012) as usize).max(64).min(n);
             let step = (win / 4).max(16);
             let mut best_e = -1.0f64;
             let mut best_c = 0usize;
             let mut i = 0usize;
-            while i + win <= y.len() {
+            while i + win <= n {
                 let mut e = 0.0f64;
-                for &v in &y[i..i + win] {
+                for &v in &yv[i..i + win] {
                     e += (v as f64) * (v as f64);
                 }
                 if e > best_e {
@@ -971,14 +1070,47 @@ pub fn apply_gain(
                 i += step;
             }
             let lo = best_c;
-            let hi = (best_c + win).min(y.len());
-            let peak = y[lo..hi]
+            let hi = (best_c + win).min(n);
+            let peak = yv[lo..hi]
                 .iter()
                 .fold(0.0f32, |acc, &v| acc.max(v.abs()));
-            if peak > 1.0e-6 && best_e > 0.0 {
-                let target = 0.005 * volume;
-                gain = ((target / peak - 1.0) * 0.01 * flags.p + 1.0).clamp(0.0, 200.0);
+
+            // Smooth voicing confidence gate to prevent catastrophic +30 dB
+            // level jumps on whisper / breathy banks when a note fluctuates
+            // around the minimum voiced-frame threshold.
+            let mut ev = 0.0f64;
+            let mut en = 0.0f64;
+            for k in 0..n {
+                ev += (yv[k] as f64) * (yv[k] as f64);
+                en += (yn[k] as f64) * (yn[k] as f64);
             }
+            let v_share = if ev + en > 1.0e-12 {
+                (ev / (ev + en)).sqrt() as f32
+            } else {
+                0.0
+            };
+            let g_conf = ((res.voiced_grains as f32 - 2.0) / 8.0).clamp(0.0, 1.0);
+            let e_conf = ((v_share - 0.15) / 0.35).clamp(0.0, 1.0);
+            // Very quiet voiced peaks (whisper recordings with peak < 0.025)
+            // would otherwise amplify noise floors by 25-200x; blend them down
+            // smoothly while keeping normal singing banks (peak >= 0.03) at full
+            // UTAU normalisation.
+            let p_conf = ((peak - 0.015) / 0.025).clamp(0.0, 1.0);
+            let conf = g_conf * e_conf * p_conf;
+
+            if peak > 1.0e-6 && best_e > 0.0 && conf > 0.0 {
+                let target = 0.005 * volume;
+                let raw_gain = ((target / peak - 1.0) * 0.01 * flags.p + 1.0).clamp(0.0, 200.0);
+                // Blend smoothly toward unity (or volume scaling) when voicing
+                // confidence is low, so consecutive breathy/voiced notes never
+                // jump abruptly in loudness.
+                let base_gain = (volume * 0.01).clamp(0.0, 4.0);
+                gain = base_gain + conf * (raw_gain - base_gain);
+            } else {
+                gain = (volume * 0.01).clamp(0.0, 4.0);
+            }
+        } else {
+            gain = (volume * 0.01).clamp(0.0, 4.0);
         }
     } else {
         gain = volume * 0.01;

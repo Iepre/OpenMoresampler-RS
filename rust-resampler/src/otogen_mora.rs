@@ -10,6 +10,9 @@ pub const VOWELS: [&str; 5] = ["a", "i", "u", "e", "o"];
 pub enum Script {
     Romaji,
     Hiragana,
+    Katakana,
+    /// Kunrei-shiki romanisation (`si`, `ti`, `tu`, `hu`, `zi`, `sya`, ...).
+    Kunrei,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,10 +32,25 @@ impl Mora {
         self.vowel.as_deref()
     }
 
+    /// Katakana spelling of this mora (`か` -> `カ`, `ゔ` -> `ヴ`).
+    pub fn katakana(&self) -> String {
+        kana_to_katakana(&self.kana)
+    }
+
+    /// Kunrei-shiki romanisation (`し` -> `si`, `ちゃ` -> `tya`, `ふ` -> `hu`).
+    pub fn kunrei(&self) -> String {
+        if let Some((_, ro)) = KUNREI_OVERRIDES.iter().find(|(ka, _)| *ka == self.kana) {
+            return (*ro).to_string();
+        }
+        self.romaji.clone()
+    }
+
     pub fn display(&self, script: Script) -> String {
         match script {
             Script::Romaji => self.romaji.clone(),
             Script::Hiragana => self.kana.clone(),
+            Script::Katakana => self.katakana(),
+            Script::Kunrei => self.kunrei(),
         }
     }
 }
@@ -43,6 +61,20 @@ pub fn kana_to_hiragana(s: &str) -> String {
             let u = c as u32;
             if (0x30A1..=0x30F6).contains(&u) {
                 char::from_u32(u - 0x60).unwrap_or(c)
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// Convert hiragana to katakana (already-katakana characters are kept).
+pub fn kana_to_katakana(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            let u = c as u32;
+            if (0x3041..=0x3096).contains(&u) || (0x309D..=0x309E).contains(&u) {
+                char::from_u32(u + 0x60).unwrap_or(c)
             } else {
                 c
             }
@@ -80,10 +112,58 @@ const KANA_OVERRIDES: &[(&str, &str)] = &[
     ("ぢ", "di"),
     ("づ", "du"),
     ("を", "wo"),
+    ("ゐ", "wi"),
+    ("ゑ", "we"),
+    ("いぇ", "ye"),
     ("じゃ", "ja"),
     ("じゅ", "ju"),
     ("じぇ", "je"),
     ("じょ", "jo"),
+];
+
+/// Kunrei-shiki romanisation used by some UTAU banks (`si`, `ti`, `tu`, `hu`,
+/// `zi`, `sya`, `tya`, `zya`, ...). Unlisted kana keep their Hepburn spelling.
+const KUNREI_OVERRIDES: &[(&str, &str)] = &[
+    ("し", "si"),
+    ("ち", "ti"),
+    ("つ", "tu"),
+    ("ふ", "hu"),
+    ("じ", "zi"),
+    ("ぢ", "di"),
+    ("づ", "du"),
+    ("を", "wo"),
+    ("しゃ", "sya"),
+    ("しゅ", "syu"),
+    ("しぇ", "sye"),
+    ("しょ", "syo"),
+    ("じゃ", "zya"),
+    ("じゅ", "zyu"),
+    ("じぇ", "zye"),
+    ("じょ", "zyo"),
+    ("ちゃ", "tya"),
+    ("ちゅ", "tyu"),
+    ("ちぇ", "tye"),
+    ("ちょ", "tyo"),
+    ("ぢゃ", "dya"),
+    ("ぢゅ", "dyu"),
+    ("ぢぇ", "dye"),
+    ("ぢょ", "dyo"),
+    ("てぃ", "thi"),
+    ("てぇ", "the"),
+    ("てゃ", "tha"),
+    ("てゅ", "thu"),
+    ("てょ", "tho"),
+    ("でぃ", "dhi"),
+    ("でぇ", "dhe"),
+    ("でゃ", "dha"),
+    ("でゅ", "dhu"),
+    ("でょ", "dho"),
+    ("てぅ", "twu"),
+    ("とぅ", "twu"),
+    ("でぅ", "dwu"),
+    ("どぅ", "dwu"),
+    ("いぇ", "ye"),
+    ("うぉ", "uo"),
 ];
 
 fn romaji_to_kana(r: &str) -> Option<&'static str> {
@@ -125,8 +205,11 @@ pub fn vowel_from_token(token: &str) -> Option<&'static str> {
 
 pub fn vowel_text(vowel: &str, script: Script) -> String {
     match script {
-        Script::Romaji => vowel.to_string(),
+        Script::Romaji | Script::Kunrei => vowel.to_string(),
         Script::Hiragana => romaji_to_kana(vowel).unwrap_or(vowel).to_string(),
+        Script::Katakana => {
+            kana_to_katakana(romaji_to_kana(vowel).unwrap_or(vowel))
+        }
     }
 }
 
@@ -325,6 +408,10 @@ static JP_MORA_TABLE: &[(&str, &str)] = &[
     ("shu", "しゅ"),
     ("she", "しぇ"),
     ("sho", "しょ"),
+    ("sya", "しゃ"),
+    ("syu", "しゅ"),
+    ("sye", "しぇ"),
+    ("syo", "しょ"),
     ("cha", "ちゃ"),
     ("chi", "ち"),
     ("chu", "ちゅ"),
@@ -334,7 +421,7 @@ static JP_MORA_TABLE: &[(&str, &str)] = &[
     ("tsi", "つぃ"),
     ("tsu", "つ"),
     ("tse", "つぇ"),
-    ("tso", "つょ"),
+    ("tso", "つぉ"),
     ("ta", "た"),
     ("ti", "てぃ"),
     ("tu", "てぅ"),
@@ -364,6 +451,7 @@ static JP_MORA_TABLE: &[(&str, &str)] = &[
     ("yi", "やぃ"),
     ("yu", "ゆ"),
     ("ye", "やぇ"),
+    ("yae", "やぇ"),
     ("yo", "よ"),
     ("ra", "ら"),
     ("ri", "り"),
@@ -400,6 +488,10 @@ static JP_MORA_TABLE: &[(&str, &str)] = &[
     ("jyu", "じゅ"),
     ("jye", "じぇ"),
     ("jyo", "じょ"),
+    ("zya", "じゃ"),
+    ("zyu", "じゅ"),
+    ("zye", "じぇ"),
+    ("zyo", "じょ"),
     ("za", "ざ"),
     ("zi", "ずぃ"),
     ("zu", "ず"),
@@ -430,11 +522,25 @@ static JP_MORA_TABLE: &[(&str, &str)] = &[
     ("kyu", "きゅ"),
     ("kye", "きぇ"),
     ("kyo", "きょ"),
-    ("tya", "てゃ"),
-    ("tyi", "てぃ"),
-    ("tyu", "てゅ"),
-    ("tye", "てぃぇ"),
-    ("tyo", "てょ"),
+    ("tya", "ちゃ"),
+    ("tyi", "ちぃ"),
+    ("tyu", "ちゅ"),
+    ("tye", "ちぇ"),
+    ("tyo", "ちょ"),
+    ("tha", "てゃ"),
+    ("thi", "てぃ"),
+    ("thu", "てゅ"),
+    ("the", "てぇ"),
+    ("tho", "てょ"),
+    ("dha", "でゃ"),
+    ("dhi", "でぃ"),
+    ("dhu", "でゅ"),
+    ("dhe", "でぇ"),
+    ("dho", "でょ"),
+    ("dya", "ぢゃ"),
+    ("dyu", "ぢゅ"),
+    ("dye", "ぢぇ"),
+    ("dyo", "ぢょ"),
     ("nya", "にゃ"),
     ("nyi", "にぃ"),
     ("nyu", "にゅ"),
@@ -475,20 +581,133 @@ static JP_MORA_TABLE: &[(&str, &str)] = &[
     ("pyu", "ぴゅ"),
     ("pye", "ぴぇ"),
     ("pyo", "ぴょ"),
+    // Extended sounds used by modern UTAU/OpenUtau reclists.
+    ("uo", "うぉ"),
+    ("kwa", "くぁ"),
+    ("kwi", "くぃ"),
+    ("kwe", "くぇ"),
+    ("kwo", "くぉ"),
+    ("gwa", "ぐぁ"),
+    ("gwi", "ぐぃ"),
+    ("gwe", "ぐぇ"),
+    ("gwo", "ぐぉ"),
+    ("twu", "とぅ"),
+    ("dwu", "どぅ"),
+    ("fya", "ふゃ"),
+    ("fyu", "ふゅ"),
+    ("fyo", "ふょ"),
+    ("vya", "ゔゃ"),
+    ("vyu", "ゔゅ"),
+    ("vyo", "ゔょ"),
+    ("fye", "ふぇ"),
 ];
+
+fn is_kana_scalar(c: char) -> bool {
+    let u = c as u32;
+    matches!(
+        u,
+        0x3041..=0x3096 | 0x309D..=0x309E | 0x30A1..=0x30F6 | 0x30FD..=0x30FE
+    )
+}
+
+fn is_small_kana(c: char) -> bool {
+    let u = c as u32;
+    matches!(
+        u,
+        0x3041
+            | 0x3043
+            | 0x3045
+            | 0x3047
+            | 0x3049
+            | 0x3083
+            | 0x3085
+            | 0x3087
+            | 0x308E
+            | 0x3095
+            | 0x3096
+            | 0x30A1
+            | 0x30A3
+            | 0x30A5
+            | 0x30A7
+            | 0x30A9
+            | 0x30E3
+            | 0x30E5
+            | 0x30E7
+            | 0x30EE
+            | 0x30F5
+            | 0x30F6
+    )
+}
+
+/// Split a separator-free kana string into individual moras by longest valid
+/// mora match: a two-character yoon / extended sound (`きゃ`, `しぇ`, `ふぁ`,
+/// `てぃ`, `うぉ`, ...) when its second character is a small kana, otherwise
+/// one character. Doubled-kana aliases (`らら` = `rra`) are never matched as a
+/// single mora here so `ららりらる` still splits into ら/ら/り/ら/る.
+/// Returns `None` unless every character is kana and at least two moras result
+/// (so a lone `か` or `きゃ` stays a single mora).
+fn split_kana_sequence(s: &str) -> Option<Vec<Mora>> {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() < 2 || !chars.iter().all(|&c| is_kana_scalar(c)) {
+        return None;
+    }
+    let mut moras = Vec::with_capacity(chars.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        let mut matched: Option<(Mora, usize)> = None;
+        if i + 1 < chars.len() && is_small_kana(chars[i + 1]) {
+            let pair: String = chars[i..i + 2].iter().collect();
+            if let Some(m) = parse_mora(&pair) {
+                matched = Some((m, 2));
+            }
+        }
+        if matched.is_none() {
+            let one: String = std::iter::once(chars[i]).collect();
+            if let Some(m) = parse_mora(&one) {
+                matched = Some((m, 1));
+            }
+        }
+        let (mora, step) = matched?;
+        moras.push(mora);
+        i += step;
+    }
+    if moras.len() >= 2 {
+        Some(moras)
+    } else {
+        None
+    }
+}
 
 /// Parse a multi-mora recording string separated by `-`, `_` or `/`, such as
 /// `ka-ki-ku-ke-ko-ka-N-ka`, `a_a_i_a_u`, `ka/ki/ku`, or `か-き-く`.
 ///
-/// Returns `None` if the string does not contain one of those separators, has
-/// leading/trailing/empty segments, fewer than two moras, or if any segment
-/// is not a single valid mora token. Callers should check
+/// Pure kana strings without separators are also split automatically by
+/// longest valid mora (`かきくけこ` -> か/き/く/け/こ, `きょう` -> きょ/う).
+/// A single leading separator before such a kana string is accepted as an
+/// initial-transition marker (`_かきくけこ`), while a leading separator before
+/// a single mora (`_ka`, `_か`, `_きゃ`) still returns `None` so dedicated VCV
+/// entries keep their meaning.
+///
+/// Returns `None` if the string has trailing/empty segments, fewer than two
+/// moras, or any segment that is not a valid mora token. Callers should check
 /// [`parse_vcv_alias`] as well so dedicated VCV entries such as `-ka` or
 /// `_shi` keep their VCV meaning.
 pub fn parse_mora_sequence(alias: &str) -> Option<Vec<Mora>> {
     let trimmed = alias.trim();
     let is_sep = |c: char| c == '-' || c == '_' || c == '/';
-    if !trimmed.contains(is_sep) || trimmed.starts_with(is_sep) || trimmed.ends_with(is_sep) {
+    if !trimmed.contains(is_sep) {
+        return split_kana_sequence(trimmed);
+    }
+    if let Some(first) = trimmed.chars().next() {
+        if is_sep(first) {
+            let rest = &trimmed[first.len_utf8()..];
+            if rest.is_empty() || rest.contains(is_sep) {
+                return None;
+            }
+            return split_kana_sequence(rest);
+        }
+    }
+    if trimmed.ends_with(is_sep) {
         return None;
     }
     let parts: Vec<&str> = trimmed.split(is_sep).collect();
@@ -685,5 +904,176 @@ mod tests {
         assert!(parse_mora_sequence("ka").is_none());
         assert!(parse_mora_sequence("a k").is_none());
         assert!(parse_mora_sequence("ka-badword").is_none());
+
+        // Pure kana strings without separators self-split by longest valid mora.
+        let plain = parse_mora_sequence("かきくけこ").unwrap();
+        let plain_romas: Vec<&str> = plain.iter().map(|m| m.romaji.as_str()).collect();
+        assert_eq!(plain_romas, vec!["ka", "ki", "ku", "ke", "ko"]);
+        assert_eq!(parse_mora_sequence("_かきくけこ").unwrap(), plain);
+        assert_eq!(parse_mora_sequence("-かきくけこ").unwrap(), plain);
+        assert_eq!(parse_mora_sequence("カキクケコ").unwrap(), plain);
+        let mixed = parse_mora_sequence("かキく").unwrap();
+        let mixed_romas: Vec<&str> = mixed.iter().map(|m| m.romaji.as_str()).collect();
+        assert_eq!(mixed_romas, vec!["ka", "ki", "ku"]);
+
+        // Yoon / extended sounds stay one mora; remaining kana split normally.
+        let yoon = parse_mora_sequence("きゃきゅきょ").unwrap();
+        let yoon_kana: Vec<&str> = yoon.iter().map(|m| m.kana.as_str()).collect();
+        assert_eq!(yoon_kana, vec!["きゃ", "きゅ", "きょ"]);
+        let kyo = parse_mora_sequence("_きょう").unwrap();
+        let kyo_romas: Vec<&str> = kyo.iter().map(|m| m.romaji.as_str()).collect();
+        assert_eq!(kyo_romas, vec!["kyo", "u"]);
+        let ext = parse_mora_sequence("しぇふぁてぃうぉ").unwrap();
+        let ext_kana: Vec<&str> = ext.iter().map(|m| m.kana.as_str()).collect();
+        assert_eq!(ext_kana, vec!["しぇ", "ふぁ", "てぃ", "うぉ"]);
+
+        // Doubled-kana aliases (rra) must not swallow two ordinary moras.
+        let ra = parse_mora_sequence("_ららりらる").unwrap();
+        let ra_romas: Vec<&str> = ra.iter().map(|m| m.romaji.as_str()).collect();
+        assert_eq!(ra_romas, vec!["ra", "ra", "ri", "ra", "ru"]);
+
+        // A lone mora (even with a leading separator) is not a sequence.
+        assert!(parse_mora_sequence("か").is_none());
+        assert!(parse_mora_sequence("_か").is_none());
+        assert!(parse_mora_sequence("きゃ").is_none());
+        assert!(parse_mora_sequence("_きゃ").is_none());
+        assert!(parse_mora_sequence("__かき").is_none());
+        assert!(parse_mora_sequence("かきくけこabc").is_none());
+        assert!(parse_mora_sequence("かきく、けこ").is_none());
+    }
+
+    #[test]
+    fn every_table_sound_parses_in_hiragana_katakana_and_romaji() {
+        for &(ro, ka) in JP_MORA_TABLE {
+            let hira = kana_to_hiragana(ka);
+            let kata = kana_to_katakana(&hira);
+            assert_ne!(hira, kata, "{} ({}) should convert to katakana", ro, ka);
+            for ch in kata.chars() {
+                let u = ch as u32;
+                assert!(
+                    matches!(u, 0x30A1..=0x30F6 | 0x30FD..=0x30FE | 0x30F4),
+                    "{} -> {} produced non-katakana U+{:04X}",
+                    ro,
+                    kata,
+                    u
+                );
+            }
+            // Hiragana, katakana and table spelling all parse to the same mora.
+            let from_hira = parse_mora(&hira)
+                .unwrap_or_else(|| panic!("hiragana {} ({}) should parse", hira, ro));
+            let from_kata = parse_mora(&kata)
+                .unwrap_or_else(|| panic!("katakana {} ({}) should parse", kata, ro));
+            let from_table = parse_mora(ka)
+                .unwrap_or_else(|| panic!("table kana {} ({}) should parse", ka, ro));
+            assert_eq!(from_hira.kana, hira, "{} kana", ro);
+            assert_eq!(from_kata.kana, hira, "{} katakana kana", ro);
+            assert_eq!(from_table.kana, hira, "{} table kana", ro);
+            assert_eq!(from_hira.romaji, from_kata.romaji, "{} romaji", ro);
+            assert_eq!(from_hira.kana, from_table.kana, "{} table vs hira", ro);
+            assert_eq!(from_hira.katakana(), kata, "{} katakana()", ro);
+            assert_eq!(from_hira.display(Script::Katakana), kata, "{} display", ro);
+            assert_eq!(from_hira.display(Script::Hiragana), hira, "{} display", ro);
+            assert!(
+                !from_hira.kunrei().is_empty(),
+                "{} should have a Kunrei spelling",
+                ro
+            );
+
+            // Every romaji table key parses; non-overridden keys keep their kana.
+            let m = parse_mora(ro)
+                .unwrap_or_else(|| panic!("romaji {} should parse", ro));
+            assert_eq!(m.romaji, ro, "{} romaji round-trip", ro);
+            if !ROMAJI_OVERRIDES.iter().any(|(key, _)| *key == ro) {
+                assert_eq!(
+                    m.kana, hira,
+                    "romaji {} should map to {} not {}",
+                    ro, hira, m.kana
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn katakana_and_kunrei_conversions_cover_special_sounds() {
+        assert_eq!(kana_to_katakana("かきくけこ"), "カキクケコ");
+        assert_eq!(kana_to_katakana("ゔぁゔぃゔぇゔぉ"), "ヴァヴィヴェヴォ");
+        assert_eq!(kana_to_katakana("ゐゑをん"), "ヰヱヲン");
+        assert_eq!(kana_to_hiragana("キャット"), "きゃっと");
+        for (kana, kata) in [
+            ("し", "シ"),
+            ("ち", "チ"),
+            ("つ", "ツ"),
+            ("ふ", "フ"),
+            ("しゃ", "シャ"),
+            ("ちゃ", "チャ"),
+            ("ふぁ", "ファ"),
+            ("てぃ", "ティ"),
+            ("でぃ", "ディ"),
+            ("とぅ", "トゥ"),
+            ("うぉ", "ウォ"),
+            ("ゐ", "ヰ"),
+            ("ゑ", "ヱ"),
+            ("を", "ヲ"),
+            ("ん", "ン"),
+        ] {
+            let m = parse_mora(kata)
+                .unwrap_or_else(|| panic!("{} should parse", kata));
+            assert_eq!(m.kana, kana, "{} kana", kata);
+            assert_eq!(m.katakana(), kata, "{} katakana", kata);
+            assert_eq!(parse_mora(kana).unwrap().katakana(), kata, "{}", kana);
+        }
+        assert_eq!(parse_mora("ゐ").unwrap().romaji, "wi");
+        assert_eq!(parse_mora("ゑ").unwrap().romaji, "we");
+        assert_eq!(parse_mora("ヰ").unwrap().katakana(), "ヰ");
+        assert_eq!(parse_mora("ヱ").unwrap().katakana(), "ヱ");
+
+        for (kana, hepburn, kunrei) in [
+            ("し", "shi", "si"),
+            ("ち", "chi", "ti"),
+            ("つ", "tsu", "tu"),
+            ("ふ", "fu", "hu"),
+            ("じ", "ji", "zi"),
+            ("しゃ", "sha", "sya"),
+            ("しゅ", "shu", "syu"),
+            ("しょ", "sho", "syo"),
+            ("じゃ", "ja", "zya"),
+            ("じゅ", "ju", "zyu"),
+            ("じょ", "jo", "zyo"),
+            ("ちゃ", "cha", "tya"),
+            ("ちゅ", "chu", "tyu"),
+            ("ちょ", "cho", "tyo"),
+            ("てぃ", "ti", "thi"),
+            ("でぃ", "di", "dhi"),
+            ("うぉ", "uo", "uo"),
+            ("いぇ", "ye", "ye"),
+        ] {
+            let m = parse_mora(kana)
+                .unwrap_or_else(|| panic!("{} should parse", kana));
+            assert_eq!(m.display(Script::Romaji), hepburn, "{} Hepburn", kana);
+            assert_eq!(m.display(Script::Kunrei), kunrei, "{} Kunrei", kana);
+            assert_eq!(m.kunrei(), kunrei, "{} kunrei()", kana);
+        }
+        // Kunrei spelling tokens parse back to the same mora.
+        for (token, kana) in [
+            ("si", "し"),
+            ("ti", "ち"),
+            ("tu", "つ"),
+            ("hu", "ふ"),
+            ("zi", "じ"),
+            ("sya", "しゃ"),
+            ("tya", "ちゃ"),
+            ("zya", "じゃ"),
+            ("thi", "てぃ"),
+            ("dhi", "でぃ"),
+        ] {
+            let m = parse_mora(token)
+                .unwrap_or_else(|| panic!("{} should parse", token));
+            assert_eq!(m.kana, kana, "{} kana", token);
+            assert_eq!(m.kunrei(), token, "{} Kunrei round-trip", token);
+        }
+        assert_eq!(vowel_text("e", Script::Katakana), "エ");
+        assert_eq!(vowel_text("o", Script::Kunrei), "o");
+        assert_eq!(parse_vcv_alias("ヲ カ").unwrap().prev, "o");
+        assert_eq!(parse_vcv_alias("ン カ").unwrap().prev, "n");
     }
 }

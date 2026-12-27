@@ -32,25 +32,43 @@ guaranteed to match Moresampler 0.8.4 exactly.
   folder path) to automatically generate `oto.ini`. It auto-detects the likely
   bank type (CV / VCV / CVVC) and alias script from filenames, `index.csv`,
   existing `oto.ini` aliases and folder hints, shows that suggestion, and
-  still requires you to enter **CV**, **VCV** or **CVVC** before rendering
-  (closing stdin without a choice leaves `oto.ini` untouched). It scans
-  subfolders for `.wav` files, reads `index.csv` when present, ignores
-  unrelated files, skips unreadable WAVs, backs up an existing `oto.ini` to
-  `oto.ini.bak`, and shows a result message box when launched by drag-and-drop
-  in Windows Explorer.
+  still requires you to enter **CV**, **VCV** or **CVVC**, an alias naming
+  choice (`1` Romaji, `2` Hiragana, `3` Katakana, `4` RMJ+HRNG,
+  `5` RMJ_HRNG+KTNK), an output encoding (`1` UTF-8, `2` Shift_JIS,
+  `3` Auto) and an effort level (`1` Low, `2` Default, `3` High, `4` Custom
+  with 1-64 render passes) before rendering (closing stdin without a choice
+  leaves `oto.ini` untouched). It scans subfolders for `.wav` files, reads
+  `index.csv` when present, ignores unrelated files, skips unreadable WAVs,
+  backs up an existing `oto.ini` to `oto.ini.bak`, and shows a result message
+  box when launched by drag-and-drop in Windows Explorer.
 - Japanese alias expansion in otogen: CV aliases, VCV transitions (`- ka`,
   `a ka`, ..., `n ka`), and CVVC vowel/consonant boundaries (`ka`, `k a`,
   `a`, `- k`, `a -`, ...) are generated from romaji, hiragana or katakana
-  filenames and `index.csv` aliases, with hiragana/romaji/phoneme style
-  options and `--format` conversion (including kunrei spellings such as
-  `si`, `ti`, `tu` and Hepburn yoon `ja`, `ju`, `je`, `jo`). Continuous
-  multi-mora recordings separated by `-`, `_` or `/` (for example
-  `ka-ki-ku-ke-ko-ka-N-ka.wav`, `a_a_i_a_u.wav`, `ka/ki/ku.wav`) are split
+  filenames and `index.csv` aliases, with hiragana/katakana/romaji/Kunrei and
+  combined naming modes (`--format`, `--naming`). Every sound gets aliases in
+  each chosen script (e.g. `ka`, `か`, `カ` for choice 5); the mora table
+  covers standard and extended sounds (`ヴぁ`, `ふぁ`, `てぃ`, `とぅ`, `つぉ`,
+  `くぁ`, `ゐ`, `ゑ`, ...) and converts between hiragana, katakana, Hepburn
+  and Kunrei-shiki romaji (`si`, `ti`, `tu`, `hu`, `sya`, `tya`, ...), with
+  legacy `--format 1/2/3` = hiragana/romaji/english. Continuous multi-mora
+  recordings separated by `-`, `_` or `/` (for example
+  `ka-ki-ku-ke-ko-ka-N-ka.wav`, `a_a_i_a_u.wav`, `ka/ki/ku.wav`) and **pure
+  kana names without separators** (`かきくけこ.wav`, `_かきくけこ.wav`,
+  `カキクケコ.wav`; yoon stays one mora, so `きょう` = きょ + う and `_ららりらる`
+  splits ら/ら/り/ら/る) are split
   into moras and rendered as CV entries, sequential VCV transitions, or the
   classic CVVC layout (`- k`, `か`, `a k`, `き`, ..., `a n`, `ん`, `n k`,
   `a -`) with per-mora timing. Dedicated VCV recordings (`_ka.wav`,
-  `-ka.wav`, `a ka.wav`, `a k a`, ...) are normalized to the selected VCV
+  `-ka.wav`, `a ka.wav`, `a k a`, `_か.wav`, ...) are normalized to the selected VCV
   style instead of being expanded.
+- Otogen output encoding: `--encoding utf-8|shift_jis|auto` (aliases `utf8`,
+  `sjis`, `cp932`, `1/2/3`) chooses the on-disk encoding of the generated
+  `oto.ini`. Shift_JIS uses a built-in CP932 codec (no Windows locale needed);
+  an explicit Shift_JIS run fails cleanly instead of corrupting the file when
+  a character cannot be encoded. `auto` keeps the encoding of an existing
+  `oto.ini` (so updates preserve the original format), then follows
+  `character.yaml` `text_file_encoding`, then the dominant WAV filename
+  script, and finally UTF-8.
 - Mode dispatcher compatible with the original `detect_mode`: resampler,
   otogen, and diagnostic modes run natively in Rust; wavtool and LLSM
   data-pack synthesis are delegated to an optional companion C core executable
@@ -95,7 +113,26 @@ moresampler-rs.exe "D:\voicebank"
 moresampler-rs.exe --otogen "D:\voicebank" --type vcv
 moresampler-rs.exe "D:\voicebank" --type cvvc --format hiragana --suffix _v2
 moresampler-rs.exe "D:\voicebank" --update --yes
+moresampler-rs.exe "D:\voicebank" --type cv --naming 3 --yes
+moresampler-rs.exe "D:\voicebank" --type cvvc --naming 5 --yes
+moresampler-rs.exe "D:\voicebank" --type cvvc --format kunrei --yes
+moresampler-rs.exe "D:\voicebank" --type cvvc --effort low --yes
+moresampler-rs.exe "D:\voicebank" --type cvvc --effort high --yes
+moresampler-rs.exe "D:\voicebank" --type cvvc --effort custom=5 --yes
+moresampler-rs.exe "D:\voicebank" --type vcv --encoding shift_jis --yes
+moresampler-rs.exe "D:\voicebank" --type vcv --encoding auto --yes
 ```
+
+Otogen supports four effort levels: `low` (classic single base pass, no
+learning, same timing as previous output with the corrected `tso` → `つぉ`
+spelling; byte-identical to v1.1), `default` (3 render passes plus read-only
+timing priors learned
+from the OpenUtau `Singers` `oto.ini` corpus), `high` (7 render passes
+with richer refinement) and `custom` (your own number of render passes,
+1-64; also `--effort custom=N` or `--passes N`). The pass list is a prefix
+chain — 1/3/7 passes reproduce low/default/high exactly — so more passes
+never make the output worse. Learning never modifies singer files; use
+`--corpus DIR` to point at another corpus root or `--no-corpus` to disable it.
 
 Otogen first auto-detects the likely bank type and alias script, then asks
 for confirmation before rendering:
@@ -108,14 +145,47 @@ Choose the oto.ini type to render:
   2) VCV   - CV aliases + VCV aliases (e.g. - ka, a ka, i ka, ...)
   3) CVVC  - CVVC aliases (e.g. ka, k a, a, - k, a -, ...)
 Select 1/2/3 [3 = CVVC]:
+
+Choose how generated aliases are named:
+  1) Romaji        - ka, shi, ... (Kunrei spelling si, ti, tu, ... is kept for Kunrei banks)
+  2) Hiragana      - か, し, ...
+  3) Katakana      - カ, シ, ...
+  4) RMJ+HRNG      - Romaji + Hiragana: both names for every sound (ka, か)
+  5) RMJ_HRNG+KTNK - Romaji + Hiragana + Katakana: all three names (ka, か, カ)
+Select 1/2/3/4/5 [2 = Hiragana]:
+
+Choose the oto.ini output encoding:
+  1) UTF-8      - universal, recommended for OpenUtau and most banks
+  2) Shift_JIS  - classic UTAU / CP932
+  3) Auto       - follow existing oto.ini, character.yaml or filenames (now: ...)
+Select 1/2/3 [3 = Auto]:
+
+Choose otogen effort level:
+  1) Low      - 1 render pass; classic deterministic timing (no corpus learning)
+  2) Default  - 3 render passes; audio refinement + read-only corpus priors
+  3) High     - 7 render passes; wider search + alignment polish
+  4) Custom   - choose your own number of render passes (1-64)
+Select 1/2/3/4 [2 = Default]:
 ```
 
 Enter `1`/`cv`, `2`/`vcv`, `3`/`cvvc`, or press Enter to accept the detected
-suggestion; `q` or closing stdin cancels without changing `oto.ini`. Pass
-`--type cv|vcv|cvvc` (or `--vcv` / `--cvvc`) to skip the question, or `--yes`
-for a non-interactive run that uses CV. `--type auto` keeps auto-detection and
-still asks. `--format auto` (default) detects hiragana vs romaji aliases from
-`index.csv`, filenames and an existing `oto.ini`.
+type; then enter `1`..`5` (or `rmj+hrng`, `rmj_hrng+ktnk`, `koon`, ...) or
+press Enter to accept the detected naming; then choose the encoding
+(`1`/`2`/`3`, Enter = Auto) and the effort (`1`..`4`, Enter = Default;
+`custom` then asks for the pass count, Enter = 5). `q` at any prompt cancels
+with
+exit code 0 without changing `oto.ini`; closing stdin (EOF) cancels with an
+error and also leaves `oto.ini` unchanged. Pass `--type cv|vcv|cvvc` (or
+`--vcv` / `--cvvc`) to skip the type question, `--format ...` / `--naming N`
+to skip the naming question, `--encoding ...` to skip the encoding question
+and `--effort ...` / `--passes N` to skip the effort question, or `--yes` for
+a non-interactive run that uses CV, auto encoding and Default effort.
+`--type auto` keeps auto-detection and still asks.
+`--format auto` (default) detects Hiragana/Katakana/Romaji aliases from
+`index.csv`, filenames and an existing `oto.ini`; `--format` also accepts
+`katakana`, `kunrei`/`koon`, `romaji_hiragana` and
+`romaji_hiragana_katakana` (`all`), while legacy `1/2/3` keep their meaning
+(hiragana / romaji / english).
 
 The folder is scanned recursively for `.wav` files; an `index.csv` in the
 folder may map files to aliases with lines such as `ka.wav,k a,ka`. Unrelated
@@ -142,8 +212,9 @@ moresampler-rs.exe --selftest
 | `rust-resampler/src/audio.rs` | WAV/AIFF I/O and sinc sample-rate conversion |
 | `rust-resampler/src/dsp.rs` | YIN F0 analysis, time mapping, TD-PSOLA, normalisation |
 | `rust-resampler/src/effects.rs` | FFT/STFT filter effects, breath/growl/distortion, low-pass |
-| `rust-resampler/src/otogen.rs` | Native Rust otogen: CV/VCV/CVVC prompt, bank-type/script auto-detection, continuous multi-mora rendering, recursive WAV scan, `index.csv`, timing analysis, backup, drag-and-drop message box |
-| `rust-resampler/src/otogen_mora.rs` | Japanese mora table: kana/romaji conversion, CVVC/VCV token parsing, and `-`/`_`/`/` mora-sequence parsing |
+| `rust-resampler/src/otogen.rs` | Native Rust otogen: CV/VCV/CVVC, naming, encoding and effort prompts, bank-type/script auto-detection, continuous multi-mora rendering, recursive WAV scan, `index.csv`, timing analysis, output encoding, backup, drag-and-drop message box |
+| `rust-resampler/src/otogen_mora.rs` | Japanese mora table: kana/romaji conversion, CVVC/VCV token parsing, and `-`/`_`/`/` + pure-kana mora-sequence parsing |
+| `rust-resampler/src/cp932.rs` | Built-in Shift_JIS / Windows-31J (CP932) codec for `oto.ini` encode/decode |
 | `rust-resampler/README.md` | Full English documentation |
 | `rust-resampler/moreconfig.txt` | Sample configuration file (all lines commented = defaults) |
 

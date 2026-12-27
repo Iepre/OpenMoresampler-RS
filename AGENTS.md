@@ -1,0 +1,69 @@
+# AGENTS.md
+
+Guidance for coding agents (OpenCode, Cursor, Codex, ...) working in this
+repository. Claude Code users: the same guidance applies (see `CLAUDE.md`).
+
+## Project
+
+OpenMoresampler-RS (`moresampler-rs`) is a native 64-bit UTAU / OpenUtau
+resampler and automatic `oto.ini` generator (otogen) written in Rust with
+zero crate dependencies. This repository contains only the Rust source; the
+legacy C core and other helper binaries are not part of it.
+
+## Commands
+
+All commands run inside `rust-resampler/`:
+
+- Build release binary: `cargo build --release`
+  → `rust-resampler/target/release/moresampler-rs.exe`
+- Run all tests: `cargo test` (57 tests)
+- DSP self-test: `cargo run --release -- --selftest`
+- Print version: `cargo run --release -- --version`
+- Otogen on a voicebank: `cargo run --release -- --otogen <voicebank_dir>`
+  (add `--type cv|vcv|cvvc`, `--encoding utf-8|shift_jis|auto`,
+  `--effort low|default|high|custom=N`, `--passes N`, `--yes` as needed)
+
+## Source map
+
+| Path | Role |
+|---|---|
+| `rust-resampler/src/main.rs` | Entry point and mode dispatcher (resampler / otogen / wavtool / llsm) |
+| `rust-resampler/src/args.rs` | Argument parsing for all modes |
+| `rust-resampler/src/resampler.rs` | Resampler mode: sample render pipeline |
+| `rust-resampler/src/flags.rs` | UTAU flag parsing (33 standard + OpenUtau expression flags) |
+| `rust-resampler/src/dsp.rs` | YIN F0 analysis, time mapping, TD-PSOLA synthesis, formant/gender warp |
+| `rust-resampler/src/effects.rs` | Flag effect implementations (breathiness, low-pass, tension, ...) |
+| `rust-resampler/src/audio.rs` | WAV/AIFF reading/writing, interpolation, sinc resampling |
+| `rust-resampler/src/config.rs` | `moreconfig.txt` support |
+| `rust-resampler/src/otogen.rs` | Native otogen: prompts, WAV scan, timing analysis, encoding, effort levels |
+| `rust-resampler/src/otogen_mora.rs` | Japanese mora table: kana/romaji conversion, mora sequence splitting |
+| `rust-resampler/src/otogen_learn.rs` | Read-only timing priors from the OpenUtau Singers corpus |
+| `rust-resampler/src/cp932.rs` | Built-in Shift_JIS / Windows-31J (CP932) codec |
+| `rust-resampler/tools/compare.py` | A/B comparison helper for rendered samples |
+
+## Conventions
+
+- **Zero dependencies**: never add entries to `[dependencies]` in
+  `Cargo.toml`; everything must stay pure Rust with no crates.
+- **Language**: code, comments, commit messages and documentation are in
+  English.
+- **Compatibility guarantee**: `--effort low` (1 render pass) must produce
+  `oto.ini` timing byte-identical to the previous release's classic otogen
+  output. Preserve this when touching otogen timing or F0 analysis
+  (`analyze_classic` is the frozen classic path used by low effort).
+- **Read-only learning**: otogen corpus learning must never write inside the
+  OpenUtau `Singers` folder (or any corpus root); it only reads `oto.ini`
+  files.
+- **Encoding safety**: writing `oto.ini` in Shift_JIS must fail cleanly when
+  a character cannot be encoded in CP932 — no partial write, keep the old
+  `oto.ini` and its `.bak` untouched.
+- Release profile: `opt-level 3`, fat LTO, 1 codegen unit, `panic = "abort"`,
+  stripped binary.
+
+## Release checklist
+
+1. `cargo test` — all tests must pass.
+2. `cargo build --release`, then run `moresampler-rs.exe --selftest`.
+3. Bump `version` in `rust-resampler/Cargo.toml`.
+4. Update `CHANGELOG.md`.
+5. Tag the release and upload `moresampler-rs.exe` as the release asset.
