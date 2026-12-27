@@ -1,0 +1,17 @@
+# moreconfig.txt - configuration for moresampler-rs.exe
+# Each line: <key> <value>. Lines starting with '#' are comments.
+# This file can be placed:
+#   - next to moresampler-rs.exe  (global configuration)
+#   - inside a voicebank folder   (overrides the global configuration)
+# Every line below is commented out, so the engine uses its defaults.
+
+# output-sampling-rate 44100
+# output-bit-depth 16
+# resampler-compatibility on
+# synthesis-utau-style-normalization full
+# synthesis-loudness-preservation on
+# synthesis-duration-extension-method auto
+# analysis-f0-range-from-path off
+# analysis-f0-min 80
+# analysis-f0-max 800
+# meta-flag-0 g0

@@ -1,0 +1,8 @@
+# Rust build output
+/rust-resampler/target/
+/rust-resampler/testdata/
+
+# Compiled binaries and intermediate files
+*.exe
+*.dll
+*.pdb

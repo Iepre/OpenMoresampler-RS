@@ -1,0 +1,3 @@
+"C:\Users\ADMIN KH\AppData\Local\Temp\opencode\w64devkit\w64devkit\bin\cmake.exe" -E rm -f CMakeFiles\moresampler.dir/objects.a
+"C:\Users\ADMIN KH\AppData\Local\Temp\opencode\w64devkit\w64devkit\bin\ar.exe" qc CMakeFiles\moresampler.dir/objects.a @CMakeFiles\moresampler.dir\objects1.rsp
+"C:\Users\ADMIN KH\AppData\Local\Temp\opencode\w64devkit\w64devkit\bin\cc.exe" -Ofast -fopenmp -Wl,--dynamicbase -Wl,--nxcompat -Wl,-s -Wl,--whole-archive CMakeFiles\moresampler.dir/objects.a -Wl,--no-whole-archive -o moresampler.exe -Wl,--out-implib,libmoresampler.dll.a -Wl,--major-image-version,0,--minor-image-version,0 @CMakeFiles\moresampler.dir\linkLibs.rsp

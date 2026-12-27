@@ -1,0 +1,3 @@
+D:/OpenMoresampler-main/build64/CMakeFiles/moresampler.dir
+D:/OpenMoresampler-main/build64/CMakeFiles/edit_cache.dir
+D:/OpenMoresampler-main/build64/CMakeFiles/rebuild_cache.dir

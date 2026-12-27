@@ -1,0 +1,6094 @@
+//! Native Rust otogen: automatic `oto.ini` generation for voicebank folders.
+//!
+//! Drop a voicebank folder onto `moresampler-rs.exe` (or pass the folder as the
+//! first argument) to generate `oto.ini` in that folder. The scanner walks the
+//! folder recursively for `.wav` files, reads `index.csv` when present, and
+//! silently skips unrelated or unreadable files.
+//!
+//! Otogen auto-detects the likely bank type (CV / VCV / CVVC) and alias script
+//! from the WAV names, `index.csv`, existing `oto.ini` and folder name, shows
+//! that suggestion, and always asks the user to choose CV, VCV or CVVC before
+//! rendering. The timing analysis is self-contained (RMS envelope + YIN voiced
+//! onset from the core DSP) so no companion C core is required.
+
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use crate::audio::read_audio;
+use crate::otogen_learn::{self, CorpusPriors, PriorCat};
+use crate::otogen_mora::{
+    parse_mora, parse_mora_sequence, parse_vcv_alias, vowel_text, Mora, Script, VcvAlias, VOWELS,
+};
+
+pub const OTOGEN_USAGE: &str = "\
+moresampler-rs otogen - native Rust automatic oto.ini generator
+
+Usage:
+  moresampler-rs.exe <voicebank_dir> [options]
+  moresampler-rs.exe --otogen <voicebank_dir> [options]
+  moresampler-rs.exe otogen <voicebank_dir> [options]
+
+Drag-and-drop:
+  Drop a folder containing .wav files (and optionally index.csv) onto
+  moresampler-rs.exe. When asked, choose CV, VCV or CVVC and otogen renders
+  the oto.ini for that voicebank type. The folder is scanned recursively,
+  unrelated files are ignored, and an existing oto.ini is backed up to
+  oto.ini.bak first.
+
+Oto types:
+  CV    one alias per sample from index.csv / filename stems (e.g. ka, a);
+        a multi-mora recording becomes one entry per mora
+  VCV   CV aliases plus VCV aliases: \"- ka\", \"a ka\", ..., \"n ka\"
+        (dedicated VCV files such as _ka, -ka or index aliases like
+        \"a ka\" / \"a k a\" are normalized to the selected style instead of
+        being expanded)
+  CVVC  CVVC alias set: \"k a\", \"ka\", \"a\", \"- k\", \"a -\", ...;
+        multi-mora recordings also get VC/VV transitions and \"- k\" / \"a -\"
+  Multi-mora recordings separated by \"-\", \"_\" or \"/\" (for example
+  ka-ki-ku-ke-ko-ka-N-ka.wav, a_a_i_a_u.wav, ka/ki/ku.wav) are split into
+  moras and segmented across the audio. Pure kana names are also split
+  automatically by longest valid mora: かきくけこ / _かきくけこ / カキクケコ
+  become ka/ki/ku/ke/ko (yoon stays one mora, so きょう = きょ + う).
+  Leading separators before a single mora (_ka, -ka, _か) are treated as
+  dedicated VCV entries.
+  Interactive mode always shows the auto-detected bank type and script
+  suggestion, then asks CV / VCV / CVVC, how aliases should be named, the
+  output encoding (UTF-8 / Shift_JIS / Auto) and the effort level (Low /
+  Default / High / Custom, with 1-64 render passes for Custom) before
+  rendering. Use --type (or the compatible --vcv / --cvvc flags), --format /
+  --naming, --encoding and --effort / --passes to skip the questions; --yes
+  uses CV, auto encoding and Default effort. Enter accepts the suggestion;
+  q cancels (exit code 0) and closing stdin (EOF) cancels with an error
+  (exit code 1) in both cases without changing oto.ini.
+
+Options:
+  --type cv|vcv|cvvc|auto   render CV, VCV or CVVC oto.ini without asking;
+                            auto detects the bank type and still asks
+  --format auto|romaji|hiragana|katakana|kunrei|english|1|2|3|
+           romaji_hiragana|romaji_hiragana_katakana|all
+                            alias naming and default VCV/CVVC style; auto
+                            (default) detects the bank script from index.csv,
+                            filenames and existing oto.ini; single-script
+                            formats convert single-token aliases (e.g. ka ->
+                            か / カ, か -> ka / カ); combined formats emit
+                            every listed spelling for each sound
+                            (romaji_hiragana = ka + か, all = ka + か + カ);
+                            kunrei uses Kunrei-shiki romaji (si, ti, tu, hu,
+                            sya, tya, ...) and Romaji banks whose existing
+                            aliases use Kunrei spelling keep Kunrei spellings;
+                            english keeps non-Japanese aliases as-is and
+                            defaults CVVC to phonemes only; legacy 1/2/3 mean
+                            hiragana / romaji / english
+  --naming 1|2|3|4|5|auto   otogen alias naming choice (same numbers as the
+                            interactive prompt): 1 Romaji, 2 Hiragana,
+                            3 Katakana, 4 Romaji+Hiragana,
+                            5 Romaji+Hiragana+Katakana; also accepts romaji,
+                            hiragana, katakana, rmj+hrng, rmj_hrng+ktnk
+  --encoding auto|utf-8|shift_jis
+                            output encoding of oto.ini (default: auto; asked
+                            interactively when omitted); also accepts
+                            utf8, sjis, cp932, windows-31j and 1/2/3
+                            utf-8      UTF-8 without BOM
+                            shift_jis  Shift_JIS / CP932 (classic UTAU)
+                            auto       keep existing oto.ini encoding when
+                                       detectable, else character.yaml
+                                       text_file_encoding, else the dominant
+                                       WAV filename script (Japanese ->
+                                       Shift_JIS), else UTF-8; falls back to
+                                       UTF-8 if a line cannot be CP932-encoded
+  --yes, -y                 do not ask questions; use CV, auto encoding and
+                            Default effort (safe defaults)
+  --overwrite | --update    replace oto.ini (default) or keep unrelated entries
+  --vcv [1..15] | --no-vcv  VCV aliases and style:
+                            1 Hiragana, 2 Romaji, 3 Phonemes, 4 Phonemes+Romaji,
+                            5 Hiragana+Romaji, 6 Hiragana+Phonemes, 7 All,
+                            8 Katakana, 9 Katakana+Phonemes,
+                            10 Hiragana+Katakana, 11 Hiragana+Katakana+Phonemes,
+                            12 Romaji+Hiragana+Katakana,
+                            13 Romaji+Hiragana+Katakana+Phonemes,
+                            14 Romaji+Katakana, 15 Romaji+Katakana+Phonemes
+  --cvvc [1..8] | --no-cvvc CVVC aliases and style:
+                            1 Phonemes, 2 Phonemes+Romaji,
+                            3 Phonemes+Hiragana, 4 All (Hiragana+Romaji+Phonemes),
+                            5 Phonemes+Katakana, 6 Hiragana+Katakana+Phonemes,
+                            7 Romaji+Hiragana+Katakana+Phonemes,
+                            8 Romaji+Katakana+Phonemes
+  --vcv-alias N | --cvvc-alias N
+  --exclude | --no-exclude  omit phoneme aliases when romaji/hiragana/katakana
+                            aliases exist
+  --rename | --no-rename    duplicate base aliases are always made unique
+  --suffix TEXT             suffix appended to every generated alias
+  --effort low|default|high|custom
+                            otogen effort level (default: default; asked
+                            interactively when omitted)
+                            low     single base pass; identical to the classic
+                                    deterministic timing (no corpus learning)
+                            default 3 render passes + extra audio features
+                                    + read-only OpenUtau Singers timing priors
+                            high    7 render passes + wider search, improved
+                                    sequence boundary snapping and per-entry
+                                    audio alignment polish; best pass wins
+                            custom  user-chosen number of render passes (1-64);
+                                    also accepts --effort custom=N / custom:N
+  --passes N                number of render passes for custom effort (1-64);
+                            implies --effort custom when --effort is omitted
+  --corpus DIR              read-only oto.ini corpus root (default:
+                            Documents\\OpenUtau\\Singers, or the
+                            MORESAMPLER_OTOGEN_CORPUS environment variable)
+  --no-corpus               disable corpus learning (default/high still run
+                            their audio-only refinement passes)
+  --help, -h                show this help
+
+index.csv format:
+  One entry per line: wav_filename,alias[,alias2...]
+  Lines starting with # or // and blank lines are ignored. Missing or invalid
+  entries are skipped. Relative wav paths (including subfolders) are allowed.
+";
+
+pub const CUSTOM_PASSES_MIN: usize = 1;
+pub const CUSTOM_PASSES_MAX: usize = 64;
+const DEFAULT_CUSTOM_PASSES: usize = 5;
+
+/// How much work otogen spends refining timing and whether read-only corpus
+/// priors from OpenUtau's Singers folder are used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Effort {
+    /// One deterministic base render pass; byte-identical to v1.1 timing.
+    Low,
+    /// 3 render passes: base, audio-refined, corpus-calibrated.
+    Default,
+    /// 7 render passes: default candidates plus wide-clamp search, improved
+    /// sequence boundary snapping and a per-entry audio alignment polish.
+    High,
+    /// User-chosen number of render passes (`1..=64`). Prefixes 1/3/7 match
+    /// low/default/high; counts > 7 run additional deterministic refinement
+    /// passes and keep the lowest-cost result.
+    Custom(usize),
+}
+
+impl Effort {
+    pub fn label(self) -> &'static str {
+        match self {
+            Effort::Low => "low",
+            Effort::Default => "default",
+            Effort::High => "high",
+            Effort::Custom(_) => "custom",
+        }
+    }
+
+    pub fn passes(self) -> usize {
+        match self {
+            Effort::Low => 1,
+            Effort::Default => 3,
+            Effort::High => 7,
+            Effort::Custom(n) => n.clamp(CUSTOM_PASSES_MIN, CUSTOM_PASSES_MAX),
+        }
+    }
+
+    pub fn uses_learning(self) -> bool {
+        !matches!(self, Effort::Low) && self.passes() > 1
+    }
+
+    pub fn parse_pass_count(s: &str) -> Result<usize, String> {
+        let trimmed = s.trim();
+        let n = trimmed.parse::<usize>().map_err(|_| {
+            format!(
+                "invalid render pass count '{}' (expected integer {}-{})",
+                s, CUSTOM_PASSES_MIN, CUSTOM_PASSES_MAX
+            )
+        })?;
+        if !(CUSTOM_PASSES_MIN..=CUSTOM_PASSES_MAX).contains(&n) {
+            return Err(format!(
+                "render pass count {} is out of range (expected {}-{})",
+                n, CUSTOM_PASSES_MIN, CUSTOM_PASSES_MAX
+            ));
+        }
+        Ok(n)
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        let lower = s.trim().to_ascii_lowercase();
+        match lower.as_str() {
+            "low" => Ok(Effort::Low),
+            "default" => Ok(Effort::Default),
+            "high" => Ok(Effort::High),
+            _ => {
+                if let Some(rest) = lower
+                    .strip_prefix("custom=")
+                    .or_else(|| lower.strip_prefix("custom:"))
+                    .or_else(|| lower.strip_prefix("custom "))
+                {
+                    let n = Self::parse_pass_count(rest)?;
+                    return Ok(Effort::Custom(n));
+                }
+                Err(format!(
+                    "invalid effort level '{}' (expected low, default, high, custom, or custom=N)",
+                    s
+                ))
+            }
+        }
+    }
+}
+
+/// On-disk text encoding for `oto.ini`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextEncoding {
+    Utf8,
+    ShiftJis,
+}
+
+impl TextEncoding {
+    pub fn label(self) -> &'static str {
+        match self {
+            TextEncoding::Utf8 => "UTF-8",
+            TextEncoding::ShiftJis => "Shift_JIS",
+        }
+    }
+}
+
+/// Output encoding selection: explicit UTF-8 / Shift_JIS, or automatic.
+/// Auto follows the existing `oto.ini` when its encoding is detectable, then
+/// `character.yaml` (`text_file_encoding`), then the dominant WAV filename
+/// script, and finally defaults to UTF-8.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EncodingMode {
+    Auto,
+    Utf8,
+    ShiftJis,
+}
+
+impl EncodingMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            EncodingMode::Auto => "auto",
+            EncodingMode::Utf8 => "UTF-8",
+            EncodingMode::ShiftJis => "Shift_JIS",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" | "3" => Ok(EncodingMode::Auto),
+            "utf-8" | "utf8" | "utf_8" | "1" => Ok(EncodingMode::Utf8),
+            "shift_jis" | "shift-jis" | "shiftjis" | "sjis" | "cp932" | "windows-31j" | "2" => {
+                Ok(EncodingMode::ShiftJis)
+            }
+            _ => Err(format!(
+                "invalid output encoding '{}' (expected auto, utf-8 or shift_jis)",
+                s
+            )),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OtoType {
+    Cv,
+    Vcv,
+    Cvvc,
+    VcvCvvc,
+}
+
+impl OtoType {
+    pub fn label(self) -> &'static str {
+        match self {
+            OtoType::Cv => "CV",
+            OtoType::Vcv => "VCV",
+            OtoType::Cvvc => "CVVC",
+            OtoType::VcvCvvc => "VCV+CVVC",
+        }
+    }
+}
+
+const VCV_STYLE_MAX: u8 = 15;
+const CVVC_STYLE_MAX: u8 = 8;
+
+/// Alias naming mode. Interactive otogen asks the user to pick 1..5; the same
+/// modes are available non-interactively through `--format` / `--naming`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Naming {
+    Romaji,
+    /// Kunrei-shiki romaji (`si`, `ti`, `tu`, `hu`, `zi`, `sya`, `tya`, ...).
+    Kunrei,
+    /// Classic `--format english`: non-Japanese aliases are kept as-is and
+    /// CVVC defaults to phonemes only.
+    English,
+    Hiragana,
+    Katakana,
+    RomajiHiragana,
+    RomajiHiraganaKatakana,
+}
+
+impl Naming {
+    pub fn label(self) -> &'static str {
+        match self {
+            Naming::Romaji => "Romaji",
+            Naming::Kunrei => "Kunrei Romaji",
+            Naming::English => "English",
+            Naming::Hiragana => "Hiragana",
+            Naming::Katakana => "Katakana",
+            Naming::RomajiHiragana => "Romaji + Hiragana",
+            Naming::RomajiHiraganaKatakana => "Romaji + Hiragana + Katakana",
+        }
+    }
+
+    fn canonical_format(self) -> &'static str {
+        match self {
+            Naming::Romaji => "romaji",
+            Naming::Kunrei => "kunrei",
+            Naming::English => "english",
+            Naming::Hiragana => "hiragana",
+            Naming::Katakana => "katakana",
+            Naming::RomajiHiragana => "romaji_hiragana",
+            Naming::RomajiHiraganaKatakana => "romaji_hiragana_katakana",
+        }
+    }
+
+    /// Parse any `--format` spelling (`None` means auto-detect).
+    pub fn from_format(format: &str) -> Option<Self> {
+        match format.trim().to_ascii_lowercase().as_str() {
+            "hiragana" | "1" => Some(Naming::Hiragana),
+            "romaji" | "2" => Some(Naming::Romaji),
+            "english" | "3" => Some(Naming::English),
+            "katakana" | "kata" => Some(Naming::Katakana),
+            "kunrei" | "kunrei-shiki" | "kunreishiki" | "koon" => Some(Naming::Kunrei),
+            "romaji_hiragana" | "romaji+hiragana" | "romaji-hiragana"
+            | "rmj_hrng" | "rmj+hrng" => Some(Naming::RomajiHiragana),
+            "romaji_hiragana_katakana" | "romaji+hiragana+katakana"
+            | "romaji-hiragana-katakana" | "rmj_hrng+ktnk" | "rmj+hrng+ktnk"
+            | "rmj_hrng_ktnk" | "all" => Some(Naming::RomajiHiraganaKatakana),
+            _ => None,
+        }
+    }
+
+    /// Parse a `--naming` value (1..5 like the interactive prompt, or a name).
+    /// `Ok(None)` means reset to auto-detect.
+    pub fn from_naming_option(value: &str) -> Result<Option<Self>, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(None),
+            "1" | "romaji" | "romanji" => Ok(Some(Naming::Romaji)),
+            "2" | "hiragana" | "hiranaga" => Ok(Some(Naming::Hiragana)),
+            "3" | "katakana" | "katanaka" => Ok(Some(Naming::Katakana)),
+            "4" | "rmj+hrng" | "rmj_hrng" | "romaji+hiragana" | "romaji_hiragana" => {
+                Ok(Some(Naming::RomajiHiragana))
+            }
+            "5" | "rmj_hrng+ktnk" | "rmj+hrng+ktnk" | "romaji+hiragana+katakana"
+            | "romaji_hiragana_katakana" | "all" => {
+                Ok(Some(Naming::RomajiHiraganaKatakana))
+            }
+            "kunrei" | "koon" => Ok(Some(Naming::Kunrei)),
+            _ => Err(format!(
+                "invalid alias naming option '{}' (expected 1..5: 1 Romaji, 2 Hiragana, 3 Katakana, 4 Romaji+Hiragana, 5 Romaji+Hiragana+Katakana, or auto)",
+                value
+            )),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Options {
+    pub dir: PathBuf,
+    pub format: String,
+    pub update: bool,
+    pub explicit_type: Option<OtoType>,
+    pub vcv_flag: Option<bool>,
+    pub cvvc_flag: Option<bool>,
+    pub vcv_alias: Option<u8>,
+    pub cvvc_alias: Option<u8>,
+    pub exclude: bool,
+    pub rename: bool,
+    pub suffix: String,
+    pub yes: bool,
+    pub effort: Effort,
+    /// True when `--effort` or `--passes` was explicitly supplied on the CLI.
+    pub explicit_effort: bool,
+    /// True when `--effort custom` was given without a pass count yet.
+    pub custom_passes_pending: bool,
+    /// Output encoding of `oto.ini` (`Auto` follows existing oto.ini,
+    /// character.yaml, filenames, then UTF-8).
+    pub encoding: EncodingMode,
+    /// True when `--encoding` was explicitly supplied on the CLI.
+    pub explicit_encoding: bool,
+    pub use_corpus: bool,
+    /// Explicit read-only corpus root; `None` discovers the OpenUtau Singers
+    /// folder (or `MORESAMPLER_OTOGEN_CORPUS`). Used by tests and `--corpus`.
+    pub corpus_dir: Option<PathBuf>,
+}
+
+impl Options {
+    fn new(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            format: "auto".to_string(),
+            update: false,
+            explicit_type: None,
+            vcv_flag: None,
+            cvvc_flag: None,
+            vcv_alias: None,
+            cvvc_alias: None,
+            exclude: false,
+            rename: false,
+            suffix: String::new(),
+            yes: false,
+            effort: Effort::Default,
+            explicit_effort: false,
+            custom_passes_pending: false,
+            encoding: EncodingMode::Auto,
+            explicit_encoding: false,
+            use_corpus: true,
+            corpus_dir: None,
+        }
+    }
+
+    /// Deterministic test options: classic low effort, no corpus scan, and
+    /// explicit UTF-8 output (auto encoding is exercised separately).
+    #[cfg(test)]
+    fn new_test(dir: PathBuf) -> Self {
+        let mut o = Self::new(dir);
+        o.effort = Effort::Low;
+        o.use_corpus = false;
+        o.encoding = EncodingMode::Utf8;
+        o.explicit_encoding = true;
+        o
+    }
+
+    /// Oto type selected explicitly on the command line, if any.
+    fn explicit_kind(&self) -> Option<OtoType> {
+        if let Some(t) = self.explicit_type {
+            return Some(t);
+        }
+        // Legacy flags: --vcv selects VCV, --cvvc selects CVVC and using both
+        // generates both alias sets. --no-vcv / --no-cvvc alone mean CV.
+        match (self.vcv_flag, self.cvvc_flag) {
+            (Some(true), Some(true)) => Some(OtoType::VcvCvvc),
+            (Some(true), _) => Some(OtoType::Vcv),
+            (_, Some(true)) => Some(OtoType::Cvvc),
+            (Some(false), _) | (_, Some(false)) => Some(OtoType::Cv),
+            (None, None) => None,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum Parsed {
+    Help,
+    Run(Options),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Timing {
+    offset: u32,
+    consonant: u32,
+    cutoff: u32,
+    preutterance: u32,
+    overlap: u32,
+}
+
+#[derive(Debug)]
+pub struct Summary {
+    pub oto_path: PathBuf,
+    pub backup: Option<PathBuf>,
+    pub oto_type: OtoType,
+    /// Resolved alias naming label (e.g. `Hiragana`, `Romaji + Hiragana`).
+    pub naming: &'static str,
+    pub wav_found: usize,
+    pub entries: usize,
+    pub skipped: Vec<String>,
+    pub index_entries: usize,
+    pub effort: Effort,
+    /// Resolved on-disk encoding label (`UTF-8` or `Shift_JIS`).
+    pub encoding: &'static str,
+    /// Why this encoding was chosen (explicit or auto-detection source).
+    pub encoding_source: String,
+    /// Number of render passes actually executed (`1`, `3`, `7` or custom `N`).
+    pub passes: usize,
+    /// 1-based index of the pass whose candidate was selected.
+    pub selected_pass: usize,
+    /// Selected candidate's quality cost (lower is better; `None` for low).
+    pub quality: Option<f64>,
+    /// Base pass candidate's quality cost under the same scoring (default/high).
+    pub base_quality: Option<f64>,
+    pub corpus_banks: usize,
+    pub corpus_entries: usize,
+    pub corpus_used: bool,
+    pub learning: String,
+}
+
+#[derive(Clone, Debug)]
+struct WavInfo {
+    path: PathBuf,
+    filename: String,
+    key: String,
+    base_lower: String,
+}
+
+#[derive(Clone, Debug)]
+struct Candidate {
+    wav_index: usize,
+    alias_raw: String,
+    from_index: bool,
+}
+
+#[derive(Clone, Debug)]
+struct CandCtx {
+    wav_index: usize,
+    alias_raw: String,
+    mora: Option<Mora>,
+    /// Present when the alias already names a specific VCV transition
+    /// (`a ka`, `- か`, `n ka`, `a_ka`, `-ka`, `a k a`, ...).
+    vcv: Option<VcvAlias>,
+    /// Present when the alias is a hyphen-separated multi-mora recording
+    /// string (`ka-ki-ku-ke-ko-ka-N-ka`, `a-a-i-a-u-a-e`, `か-き-く`, ...).
+    seq: Option<Vec<Mora>>,
+    from_index: bool,
+}
+
+/// Which timing family produced an entry. Used only by the effort-level
+/// candidate scorer to know which audio relation the timing is supposed to
+/// satisfy (e.g. `offset + preutterance` should land on the vowel onset for
+/// base CV timing, while `offset + 5 ms` anchors a vowel-only alias).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TimingRole {
+    Base,
+    Vowel,
+    Onset,
+    SeqMora,
+    SeqVcv,
+    SeqOnset,
+    SeqTransition,
+    SeqTrailing,
+}
+
+#[derive(Clone, Debug)]
+struct EntrySpec {
+    wav_index: usize,
+    alias: String,
+    timing: Timing,
+    /// Ownership priority for generated shared aliases: 2 = standalone vowel
+    /// from a vowel-only recording, 1 = vowel alias from a CV recording,
+    /// 0 = ordinary generated alias (first candidate wins).
+    priority: u8,
+    role: TimingRole,
+}
+
+struct GenSink {
+    specs: Vec<EntrySpec>,
+    gen_owner: HashMap<String, usize>,
+    used_base: HashSet<String>,
+    suffix: String,
+}
+
+impl GenSink {
+    fn push(
+        &mut self,
+        wav_index: usize,
+        alias_raw: &str,
+        timing: Timing,
+        priority: u8,
+        role: TimingRole,
+    ) {
+        let normalized = normalize_alias(alias_raw, "sample");
+        let alias = format_alias_value(&normalized, &self.suffix);
+        if self.used_base.contains(&alias) {
+            return;
+        }
+        if let Some(&idx) = self.gen_owner.get(&alias) {
+            if priority > self.specs[idx].priority {
+                self.specs[idx] = EntrySpec {
+                    wav_index,
+                    alias,
+                    timing,
+                    priority,
+                    role,
+                };
+            }
+            return;
+        }
+        let idx = self.specs.len();
+        self.specs.push(EntrySpec {
+            wav_index,
+            alias: alias.clone(),
+            timing,
+            priority,
+            role,
+        });
+        self.gen_owner.insert(alias, idx);
+    }
+
+    /// Sequence recordings (continuous multi-mora WAVs) must keep every
+    /// occurrence of a repeated alias (e.g. the same `か` mora appearing three
+    /// times in `ka-ki-ku-ke-ko-ka-N-ka.wav`). Duplicate aliases in oto.ini
+    /// are valid and are selected by offset, so they bypass shared-alias
+    /// ownership/deduplication.
+    fn push_seq(&mut self, wav_index: usize, alias_raw: &str, timing: Timing, role: TimingRole) {
+        let normalized = normalize_alias(alias_raw, "sample");
+        let alias = format_alias_value(&normalized, &self.suffix);
+        // In combined VCV+CVVC mode both sequence emitters produce the same
+        // trailing release alias; skip an exact duplicate (same WAV, alias and
+        // timing) while keeping repeated moras that have different timings.
+        if self.specs.iter().any(|s| {
+            s.wav_index == wav_index && s.alias == alias && s.timing == timing && s.role == role
+        }) {
+            return;
+        }
+        self.specs.push(EntrySpec {
+            wav_index,
+            alias,
+            timing,
+            priority: 1,
+            role,
+        });
+    }
+}
+
+fn format_alias_value(a: &str, suffix: &str) -> String {
+    let mut s = a.trim().to_string();
+    if !suffix.is_empty() && !s.ends_with(suffix) {
+        s.push_str(suffix);
+    }
+    s
+}
+
+fn parse_bool_choice(a: &str) -> Result<u8, String> {
+    parse_alias_choice(a, VCV_STYLE_MAX)
+}
+
+fn parse_alias_choice(a: &str, max: u8) -> Result<u8, String> {
+    let n: u8 = a
+        .parse()
+        .map_err(|_| format!("invalid alias option '{}'", a))?;
+    if (1..=max).contains(&n) {
+        Ok(n)
+    } else {
+        Err(format!(
+            "alias option must be between 1 and {}, got '{}'",
+            max, a
+        ))
+    }
+}
+
+fn parse_type_choice(a: &str) -> Result<OtoType, String> {
+    match a.trim().to_ascii_lowercase().as_str() {
+        "cv" | "1" => Ok(OtoType::Cv),
+        "vcv" | "2" => Ok(OtoType::Vcv),
+        "cvvc" | "3" => Ok(OtoType::Cvvc),
+        _ => Err(format!(
+            "invalid oto type '{}' (expected cv, vcv, cvvc or auto)",
+            a
+        )),
+    }
+}
+
+fn take_value(
+    inline: Option<&str>,
+    args: &[OsString],
+    i: &mut usize,
+    name: &str,
+) -> Result<String, String> {
+    if let Some(v) = inline {
+        return Ok(v.to_string());
+    }
+    if *i + 1 >= args.len() {
+        return Err(format!("{} needs a value", name));
+    }
+    *i += 1;
+    Ok(args[*i].to_string_lossy().into_owned())
+}
+
+/// Parse otogen arguments. `args[0]` must be the voicebank directory.
+pub fn parse_options(args: &[OsString]) -> Result<Parsed, String> {
+    if args.is_empty() {
+        return Err("otogen needs a voicebank directory".to_string());
+    }
+    let first = args[0].to_string_lossy();
+    if first == "--help" || first == "-h" || first == "/?" {
+        return Ok(Parsed::Help);
+    }
+    let dir = PathBuf::from(&args[0]);
+    if !dir.is_dir() {
+        return Err(format!(
+            "voicebank directory not found: {}",
+            dir.display()
+        ));
+    }
+    let mut opts = Options::new(dir);
+    let mut i = 1usize;
+    while i < args.len() {
+        let a = args[i].to_string_lossy().into_owned();
+        if a == "--help" || a == "-h" {
+            return Ok(Parsed::Help);
+        }
+        if a == "--yes" || a == "-y" {
+            opts.yes = true;
+            i += 1;
+            continue;
+        }
+        if !a.starts_with("--") {
+            return Err(format!("unexpected argument '{}'", a));
+        }
+        let (key, inline) = match a.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (a.as_str(), None),
+        };
+        match key {
+            "--type" | "--oto-type" => {
+                let v = take_value(inline, args, &mut i, "--type")?;
+                if v.trim().eq_ignore_ascii_case("auto") {
+                    opts.explicit_type = None;
+                } else {
+                    opts.explicit_type = Some(parse_type_choice(&v)?);
+                }
+            }
+            "--format" => {
+                let v = take_value(inline, args, &mut i, "--format")?;
+                let lv = v.trim().to_ascii_lowercase();
+                if lv == "auto" {
+                    opts.format = lv;
+                } else if matches!(
+                    lv.as_str(),
+                    "hiragana" | "romaji" | "english" | "1" | "2" | "3"
+                ) {
+                    // Legacy spellings keep their historical meaning:
+                    // 1 = hiragana, 2 = romaji, 3 = english.
+                    opts.format = lv;
+                } else if let Some(n) = Naming::from_format(&lv) {
+                    opts.format = n.canonical_format().to_string();
+                } else {
+                    return Err(format!(
+                        "invalid format option '{}' (expected auto, romaji, hiragana, katakana, kunrei, english, romaji_hiragana, romaji_hiragana_katakana, or legacy 1/2/3)",
+                        v
+                    ));
+                }
+            }
+            "--naming" | "--alias-naming" => {
+                let v = take_value(inline, args, &mut i, "--naming")?;
+                opts.format = match Naming::from_naming_option(&v)? {
+                    Some(n) => n.canonical_format().to_string(),
+                    None => "auto".to_string(),
+                };
+            }
+            "--overwrite" => opts.update = false,
+            "--update" => opts.update = true,
+            "--no-vcv" => opts.vcv_flag = Some(false),
+            "--vcv" => {
+                opts.vcv_flag = Some(true);
+                if let Some(v) = inline {
+                    opts.vcv_alias = Some(parse_bool_choice(v)?);
+                } else if i + 1 < args.len() {
+                    let nv = args[i + 1].to_string_lossy().into_owned();
+                    if !nv.starts_with('-') {
+                        opts.vcv_alias = Some(parse_bool_choice(&nv)?);
+                        i += 1;
+                    }
+                }
+            }
+            "--vcv-alias" => {
+                let v = take_value(inline, args, &mut i, "--vcv-alias")?;
+                opts.vcv_alias = Some(parse_bool_choice(&v)?);
+                opts.vcv_flag = Some(true);
+            }
+            "--no-cvvc" => opts.cvvc_flag = Some(false),
+            "--cvvc" => {
+                opts.cvvc_flag = Some(true);
+                if let Some(v) = inline {
+                    opts.cvvc_alias = Some(parse_alias_choice(v, CVVC_STYLE_MAX)?);
+                } else if i + 1 < args.len() {
+                    let nv = args[i + 1].to_string_lossy().into_owned();
+                    if !nv.starts_with('-') {
+                        opts.cvvc_alias = Some(parse_alias_choice(&nv, CVVC_STYLE_MAX)?);
+                        i += 1;
+                    }
+                }
+            }
+            "--cvvc-alias" => {
+                let v = take_value(inline, args, &mut i, "--cvvc-alias")?;
+                opts.cvvc_alias = Some(parse_alias_choice(&v, CVVC_STYLE_MAX)?);
+                opts.cvvc_flag = Some(true);
+            }
+            "--exclude" => opts.exclude = true,
+            "--no-exclude" => opts.exclude = false,
+            "--rename" => opts.rename = true,
+            "--no-rename" => opts.rename = false,
+            "--suffix" => {
+                opts.suffix = take_value(inline, args, &mut i, "--suffix")?;
+            }
+            "--effort" => {
+                let v = take_value(inline, args, &mut i, "--effort")?;
+                let lv = v.trim().to_ascii_lowercase();
+                if lv == "custom" {
+                    opts.effort = Effort::Custom(DEFAULT_CUSTOM_PASSES);
+                    opts.explicit_effort = true;
+                    opts.custom_passes_pending = true;
+                } else {
+                    opts.effort = Effort::parse(&v)?;
+                    opts.explicit_effort = true;
+                    opts.custom_passes_pending = false;
+                }
+            }
+            "--passes" | "--render-passes" => {
+                let v = take_value(inline, args, &mut i, "--passes")?;
+                let n = Effort::parse_pass_count(&v)?;
+                opts.effort = Effort::Custom(n);
+                opts.explicit_effort = true;
+                opts.custom_passes_pending = false;
+            }
+            "--encoding" | "--oto-encoding" | "--output-encoding" => {
+                let v = take_value(inline, args, &mut i, "--encoding")?;
+                opts.encoding = EncodingMode::parse(&v)?;
+                opts.explicit_encoding = true;
+            }
+            "--corpus" => {
+                let v = take_value(inline, args, &mut i, "--corpus")?;
+                opts.corpus_dir = Some(PathBuf::from(v));
+                opts.use_corpus = true;
+            }
+            "--no-corpus" => {
+                opts.use_corpus = false;
+            }
+            _ => return Err(format!("unknown otogen option '{}'", key)),
+        }
+        i += 1;
+    }
+    Ok(Parsed::Run(opts))
+}
+
+fn decode_text(bytes: &[u8]) -> String {
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+        let u: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&u);
+    }
+    if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
+        let u: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&u);
+    }
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+    // Classic UTAU banks ship Shift_JIS (CP932) `oto.ini` / `index.csv`.
+    // Prefer CP932 when the decoded text actually contains Japanese
+    // characters so non-Japanese legacy code pages do not get misread.
+    if let Some(s) = crate::cp932::decode_strict(bytes) {
+        if s.chars().any(|c| {
+            matches!(
+                c as u32,
+                0x3040..=0x30FF | 0x31F0..=0x31FF | 0x4E00..=0x9FFF | 0xFF66..=0xFF9F
+            )
+        }) {
+            return s;
+        }
+    }
+    #[cfg(windows)]
+    if let Some(s) = win::acp_to_string(bytes) {
+        return s;
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Parse a `character.yaml` `text_file_encoding` value.
+fn parse_encoding_name(value: &str) -> Option<TextEncoding> {
+    let v = value
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'' || c == ' ')
+        .to_ascii_lowercase();
+    match v.as_str() {
+        "utf-8" | "utf8" | "utf_8" => Some(TextEncoding::Utf8),
+        "shift_jis" | "shift-jis" | "shiftjis" | "sjis" | "cp932" | "windows-31j" => {
+            Some(TextEncoding::ShiftJis)
+        }
+        _ => None,
+    }
+}
+
+fn find_character_yaml(root: &Path) -> Option<PathBuf> {
+    let rd = fs::read_dir(root).ok()?;
+    for e in rd.flatten() {
+        let p = e.path();
+        if !p.is_file() {
+            continue;
+        }
+        if let Some(name) = p.file_name() {
+            let n = name.to_string_lossy();
+            if n.eq_ignore_ascii_case("character.yaml") || n.eq_ignore_ascii_case("character.yml") {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// Read `text_file_encoding` from `character.yaml` at the bank root, if any.
+fn character_yaml_encoding(root: &Path) -> Option<TextEncoding> {
+    let path = find_character_yaml(root)?;
+    let bytes = fs::read(&path).ok()?;
+    let text = decode_text(&bytes);
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        if key.trim().eq_ignore_ascii_case("text_file_encoding") {
+            return parse_encoding_name(value);
+        }
+    }
+    None
+}
+
+/// Detect the encoding of existing UTF-8 / Shift_JIS text. Returns `None` for
+/// empty or pure-ASCII files (which are valid in both encodings) and for
+/// content that is neither UTF-8 nor valid CP932.
+fn detect_existing_text_encoding(bytes: &[u8]) -> Option<TextEncoding> {
+    if bytes.is_empty() {
+        return None;
+    }
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF])
+        || bytes.starts_with(&[0xFF, 0xFE])
+        || bytes.starts_with(&[0xFE, 0xFF])
+    {
+        return Some(TextEncoding::Utf8);
+    }
+    if bytes.iter().all(|b| *b < 0x80) {
+        return None;
+    }
+    if std::str::from_utf8(bytes).is_ok() {
+        return Some(TextEncoding::Utf8);
+    }
+    if crate::cp932::decode_strict(bytes).is_some() {
+        return Some(TextEncoding::ShiftJis);
+    }
+    None
+}
+
+/// True when every non-ASCII character is CP932-encodable and at least one
+/// is Japanese (kana, CJK ideograph or full-width form).
+fn is_cp932_japanese_text(s: &str) -> bool {
+    let mut has_jp = false;
+    for ch in s.chars() {
+        if ch.is_ascii() {
+            continue;
+        }
+        if !crate::cp932::can_encode_char(ch) {
+            return false;
+        }
+        let u = ch as u32;
+        if matches!(
+            u,
+            0x3000..=0x30FF | 0x31F0..=0x31FF | 0x4E00..=0x9FFF | 0xFF00..=0xFFEF
+        ) {
+            has_jp = true;
+        }
+    }
+    has_jp
+}
+
+/// Automatic output encoding: existing `oto.ini` encoding first (so updates
+/// preserve the original file format), then `character.yaml`
+/// `text_file_encoding`, then the dominant WAV filename script, then UTF-8.
+fn detect_auto_encoding(
+    root: &Path,
+    wavs: &[WavInfo],
+    old_oto: Option<&[u8]>,
+) -> (TextEncoding, String) {
+    if let Some(enc) = old_oto.and_then(detect_existing_text_encoding) {
+        let why = match enc {
+            TextEncoding::Utf8 => "existing oto.ini is UTF-8",
+            TextEncoding::ShiftJis => "existing oto.ini is Shift_JIS",
+        };
+        return (enc, why.to_string());
+    }
+    if let Some(enc) = character_yaml_encoding(root) {
+        let why = match enc {
+            TextEncoding::Utf8 => "character.yaml text_file_encoding = utf-8",
+            TextEncoding::ShiftJis => "character.yaml text_file_encoding = shift_jis",
+        };
+        return (enc, why.to_string());
+    }
+    let mut non_ascii = 0usize;
+    let mut japanese = 0usize;
+    for w in wavs {
+        if w.filename.chars().any(|c| !c.is_ascii()) {
+            non_ascii += 1;
+            if is_cp932_japanese_text(&w.filename) {
+                japanese += 1;
+            }
+        }
+    }
+    if non_ascii > 0 {
+        if japanese * 2 > non_ascii {
+            return (
+                TextEncoding::ShiftJis,
+                format!(
+                    "dominant filename script is Japanese ({}/{} non-ASCII WAV names)",
+                    japanese, non_ascii
+                ),
+            );
+        }
+        return (
+            TextEncoding::Utf8,
+            format!(
+                "filenames are not predominantly Japanese ({}/{} Japanese)",
+                japanese, non_ascii
+            ),
+        );
+    }
+    (
+        TextEncoding::Utf8,
+        "default UTF-8 (no existing oto.ini, character.yaml or non-ASCII filenames)"
+            .to_string(),
+    )
+}
+
+/// Automatic encoding preview for the interactive prompt.
+fn preview_auto_encoding(root: &Path) -> (TextEncoding, String) {
+    let mut skipped = Vec::new();
+    let wavs = scan_wavs(root, &mut skipped);
+    let old_bytes = fs::read(root.join("oto.ini")).ok();
+    detect_auto_encoding(root, &wavs, old_bytes.as_deref())
+}
+
+/// Resolve the requested encoding mode to a concrete encoding and a short
+/// human-readable explanation.
+fn resolve_output_encoding(
+    root: &Path,
+    wavs: &[WavInfo],
+    old_oto: Option<&[u8]>,
+    mode: EncodingMode,
+) -> (TextEncoding, String) {
+    match mode {
+        EncodingMode::Utf8 => (TextEncoding::Utf8, "selected UTF-8".to_string()),
+        EncodingMode::ShiftJis => (TextEncoding::ShiftJis, "selected Shift_JIS".to_string()),
+        EncodingMode::Auto => {
+            let (enc, why) = detect_auto_encoding(root, wavs, old_oto);
+            (enc, format!("auto: {}", why))
+        }
+    }
+}
+
+fn parse_csv_fields(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    cur.push('"');
+                    chars.next();
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                cur.push(c);
+            }
+        } else {
+            match c {
+                ',' => {
+                    fields.push(std::mem::take(&mut cur));
+                }
+                '"' if cur.trim().is_empty() => {
+                    cur.clear();
+                    in_quotes = true;
+                }
+                _ => cur.push(c),
+            }
+        }
+    }
+    fields.push(cur);
+    fields
+}
+
+fn normalize_alias(a: &str, fallback: &str) -> String {
+    let mut s: String = a
+        .chars()
+        .map(|c| match c {
+            '\r' | '\n' | '\t' | ',' | '=' => ' ',
+            _ => c,
+        })
+        .collect();
+    s = s.trim().to_string();
+    if s.is_empty() {
+        s = fallback.trim().to_string();
+    }
+    s
+}
+
+fn stem_alias(path: &Path) -> String {
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let s = normalize_alias(&stem, "sample");
+    if s.is_empty() {
+        "sample".to_string()
+    } else {
+        s
+    }
+}
+
+fn oto_filename_for(root: &Path, path: &Path) -> String {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    let parts: Vec<String> = rel
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(p) => Some(p.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    if cfg!(windows) {
+        parts.join("\\")
+    } else {
+        parts.join("/")
+    }
+}
+
+fn key_for(path: &Path) -> String {
+    let mut s = path.to_string_lossy().replace('\\', "/");
+    s = s.to_lowercase();
+    s
+}
+
+fn find_index_csv(root: &Path) -> Option<PathBuf> {
+    let rd = fs::read_dir(root).ok()?;
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_file() {
+            if let Some(name) = p.file_name() {
+                if name.to_string_lossy().eq_ignore_ascii_case("index.csv") {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn scan_wavs(root: &Path, skipped: &mut Vec<String>) -> Vec<WavInfo> {
+    fn walk(dir: &Path, root: &Path, out: &mut Vec<PathBuf>, depth: usize) {
+        if depth > 24 {
+            return;
+        }
+        let rd = match fs::read_dir(dir) {
+            Ok(r) => r,
+            Err(_) => return,
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            let ft = match e.file_type() {
+                Ok(f) => f,
+                Err(_) => continue,
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let name = e.file_name().to_string_lossy().into_owned();
+            if ft.is_dir() {
+                if name.starts_with('.')
+                    || name.eq_ignore_ascii_case("__MACOSX")
+                    || name.eq_ignore_ascii_case("System Volume Information")
+                {
+                    continue;
+                }
+                walk(&p, root, out, depth + 1);
+            } else if ft.is_file() {
+                if name.starts_with('.') {
+                    continue;
+                }
+                let is_wav = p
+                    .extension()
+                    .map(|x| x.to_string_lossy().eq_ignore_ascii_case("wav"))
+                    .unwrap_or(false);
+                if is_wav {
+                    out.push(p);
+                }
+            }
+        }
+    }
+
+    let mut paths = Vec::new();
+    walk(root, root, &mut paths, 0);
+    paths.sort_by(|a, b| {
+        oto_filename_for(root, a)
+            .to_lowercase()
+            .cmp(&oto_filename_for(root, b).to_lowercase())
+    });
+    let mut out = Vec::new();
+    for p in paths {
+        let filename = oto_filename_for(root, &p);
+        let key = key_for(Path::new(&filename));
+        let base_lower = p
+            .file_name()
+            .map(|x| x.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        if base_lower.is_empty() {
+            skipped.push(format!("invalid path '{}'", p.display()));
+            continue;
+        }
+        out.push(WavInfo {
+            path: p,
+            filename,
+            key,
+            base_lower,
+        });
+    }
+    out
+}
+
+fn resolve_index_file(
+    root: &Path,
+    field: &str,
+    wavs: &[WavInfo],
+    by_key: &HashMap<String, usize>,
+    by_base: &HashMap<String, Vec<usize>>,
+) -> Option<usize> {
+    let mut name = field.trim().trim_matches('"').trim().replace('\\', "/");
+    if name.is_empty() {
+        return None;
+    }
+    if !name.to_ascii_lowercase().ends_with(".wav") {
+        name.push_str(".wav");
+    }
+    let joined = root.join(name.replace('/', std::path::MAIN_SEPARATOR_STR));
+    if joined.is_file() {
+        let rel = joined.strip_prefix(root).unwrap_or(&joined);
+        let fname = oto_filename_for(root, rel);
+        let k = key_for(Path::new(&fname));
+        if let Some(&idx) = by_key.get(&k) {
+            return Some(idx);
+        }
+    }
+    let k = key_for(Path::new(&name));
+    if let Some(&idx) = by_key.get(&k) {
+        return Some(idx);
+    }
+    let base = name.rsplit('/').next().unwrap_or(&name).to_lowercase();
+    if let Some(list) = by_base.get(&base) {
+        if list.len() == 1 {
+            return Some(list[0]);
+        }
+        if let Some(&idx) = list.iter().find(|&&i| wavs[i].key == k) {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn build_candidates(
+    root: &Path,
+    wavs: &[WavInfo],
+    skipped: &mut Vec<String>,
+) -> (Vec<Candidate>, usize) {
+    let mut by_key: HashMap<String, usize> = HashMap::new();
+    let mut by_base: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, w) in wavs.iter().enumerate() {
+        by_key.insert(w.key.clone(), i);
+        by_base.entry(w.base_lower.clone()).or_default().push(i);
+    }
+
+    let mut indexed = vec![false; wavs.len()];
+    let mut raw: Vec<Candidate> = Vec::new();
+    let mut index_entries = 0usize;
+
+    if let Some(index_path) = find_index_csv(root) {
+        match fs::read(&index_path) {
+            Ok(bytes) => {
+                let text = decode_text(&bytes);
+                for (lineno, raw_line) in text.lines().enumerate() {
+                    let line = raw_line.trim().trim_end_matches('\r');
+                    if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+                        continue;
+                    }
+                    let fields = parse_csv_fields(line);
+                    if fields.len() < 2 {
+                        skipped.push(format!(
+                            "index.csv:{}: expected 'filename,alias'",
+                            lineno + 1
+                        ));
+                        continue;
+                    }
+                    let file_field = fields[0].trim().to_string();
+                    let alias_fields: Vec<String> = fields[1..]
+                        .iter()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if file_field.is_empty() || alias_fields.is_empty() {
+                        skipped.push(format!(
+                            "index.csv:{}: empty filename or alias",
+                            lineno + 1
+                        ));
+                        continue;
+                    }
+                    let Some(idx) =
+                        resolve_index_file(root, &file_field, wavs, &by_key, &by_base)
+                    else {
+                        skipped.push(format!(
+                            "index.csv:{}: wav not found '{}'",
+                            lineno + 1,
+                            file_field
+                        ));
+                        continue;
+                    };
+                    indexed[idx] = true;
+                    for al in alias_fields {
+                        raw.push(Candidate {
+                            wav_index: idx,
+                            alias_raw: normalize_alias(&al, "sample"),
+                            from_index: true,
+                        });
+                        index_entries += 1;
+                    }
+                }
+            }
+            Err(e) => skipped.push(format!(
+                "index.csv: cannot read ({}); scanning wav files instead",
+                e
+            )),
+        }
+    }
+
+    for (i, w) in wavs.iter().enumerate() {
+        if indexed[i] {
+            continue;
+        }
+        raw.push(Candidate {
+            wav_index: i,
+            alias_raw: normalize_alias(&stem_alias(Path::new(&w.filename)), "sample"),
+            from_index: false,
+        });
+    }
+
+    (raw, index_entries)
+}
+
+#[derive(Clone, Debug)]
+struct AudioFeatures {
+    duration_ms: f64,
+    active_start_ms: f64,
+    active_end_ms: f64,
+    voiced_start_ms: Option<f64>,
+    /// First stable voiced frame whose RMS also reaches the vowel-body energy
+    /// threshold (extra accuracy feature for default/high effort).
+    vowel_start_ms: Option<f64>,
+    /// Energy-based onset fallback for unvoiced / whisper recordings.
+    energy_onset_ms: Option<f64>,
+    silent: bool,
+    frame_ms: f64,
+    peak_rms: f64,
+    rms: Vec<f64>,
+    f0_hop_ms: f64,
+    f0: Vec<f32>,
+}
+
+fn analyze_features(path: &Path, classic_yin: bool) -> Result<AudioFeatures, String> {
+    let audio = read_audio(path)?;
+    if audio.sample_rate == 0 || audio.samples.is_empty() {
+        return Err("empty audio".to_string());
+    }
+    let fs = audio.sample_rate as f64;
+    let duration_ms = audio.samples.len() as f64 / fs * 1000.0;
+    let frame = ((audio.sample_rate as usize) / 500).max(1); // ~2 ms
+    let nframes = (audio.samples.len() + frame - 1) / frame;
+    let mut rms = Vec::with_capacity(nframes);
+    let mut peak_rms = 0.0f64;
+    for fi in 0..nframes {
+        let a = fi * frame;
+        let b = ((fi + 1) * frame).min(audio.samples.len());
+        if b <= a {
+            rms.push(0.0);
+            continue;
+        }
+        let mut ss = 0.0f64;
+        for &v in &audio.samples[a..b] {
+            let d = v as f64;
+            ss += d * d;
+        }
+        let r = (ss / (b - a) as f64).sqrt();
+        if r > peak_rms {
+            peak_rms = r;
+        }
+        rms.push(r);
+    }
+
+    if peak_rms < 1.0e-4 {
+        return Ok(AudioFeatures {
+            duration_ms,
+            active_start_ms: 0.0,
+            active_end_ms: duration_ms,
+            voiced_start_ms: None,
+            vowel_start_ms: None,
+            energy_onset_ms: None,
+            silent: true,
+            frame_ms: frame as f64 / fs * 1000.0,
+            peak_rms: 0.0,
+            rms,
+            f0_hop_ms: 0.0,
+            f0: Vec::new(),
+        });
+    }
+
+    let frame_ms = frame as f64 / fs * 1000.0;
+    let thr = (peak_rms * 0.03).max(1.0e-5);
+    let first = rms.iter().position(|&r| r >= thr).unwrap_or(0);
+    let last = rms
+        .iter()
+        .rposition(|&r| r >= thr)
+        .unwrap_or(nframes.saturating_sub(1));
+    let active_start_ms = (first as f64 * frame_ms).min(duration_ms);
+    let active_end_ms = ((last as f64 + 1.0) * frame_ms)
+        .min(duration_ms)
+        .max(active_start_ms);
+
+    // Find the first stable voiced frame (three consecutive voiced YIN frames)
+    // after the active onset. This is the vowel onset after a consonant.
+    // Low effort (one base pass) uses the classic F0 track so its timing is
+    // identical to the classic release. Multi-pass efforts use the improved
+    // F0 cleanup (better on breathy/quiet vowels).
+    let analysis = if classic_yin {
+        crate::dsp::analyze_classic(&audio.samples, audio.sample_rate, 60.0, 1000.0)
+    } else {
+        crate::dsp::analyze(&audio.samples, audio.sample_rate, 60.0, 1000.0)
+    };
+    let hop_ms = analysis.hop as f64 / fs * 1000.0;
+    let mut voiced_start_ms = None;
+    if !analysis.f0.is_empty() && hop_ms > 0.0 {
+        let mut i = (((active_start_ms - 15.0).max(0.0) / hop_ms).floor() as usize)
+            .min(analysis.f0.len());
+        while i < analysis.f0.len() {
+            if analysis.f0[i] > 0.0 {
+                let ok1 = i + 1 >= analysis.f0.len() || analysis.f0[i + 1] > 0.0;
+                let ok2 = i + 2 >= analysis.f0.len() || analysis.f0[i + 2] > 0.0;
+                if ok1 && ok2 {
+                    let t = (i as f64 * hop_ms)
+                        .max(active_start_ms)
+                        .min(active_end_ms);
+                    voiced_start_ms = Some(t);
+                    break;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    // Extra accuracy features (default/high effort): a vowel-body onset that
+    // requires both YIN voicing and enough RMS energy, plus an energy-based
+    // fallback onset for unvoiced / whisper voicebanks.
+    let rms_at = |t: f64| -> f64 {
+        if rms.is_empty() || frame_ms <= 0.0 {
+            return 0.0;
+        }
+        let idx = ((t.max(0.0) / frame_ms).floor() as usize).min(rms.len() - 1);
+        rms[idx]
+    };
+    let mut vowel_start_ms = None;
+    if !analysis.f0.is_empty() && hop_ms > 0.0 {
+        let e_thr = peak_rms * 0.12;
+        let start_i = (((active_start_ms - 15.0).max(0.0) / hop_ms).floor() as usize)
+            .min(analysis.f0.len());
+        for i in start_i..analysis.f0.len() {
+            let run3 = analysis.f0[i] > 0.0
+                && (i + 1 >= analysis.f0.len() || analysis.f0[i + 1] > 0.0)
+                && (i + 2 >= analysis.f0.len() || analysis.f0[i + 2] > 0.0);
+            if !run3 {
+                continue;
+            }
+            let ti = i as f64 * hop_ms;
+            let energy_ok = rms.is_empty()
+                || (rms_at(ti) >= e_thr
+                    && rms_at(ti + hop_ms) >= e_thr
+                    && rms_at(ti + 2.0 * hop_ms) >= e_thr);
+            if energy_ok {
+                vowel_start_ms =
+                    Some(ti.max(active_start_ms).min(active_end_ms));
+                break;
+            }
+        }
+    }
+    let mut energy_onset_ms = None;
+    if !rms.is_empty() && frame_ms > 0.0 {
+        let e_onset = peak_rms * 0.35;
+        let start_f = ((active_start_ms.max(0.0)) / frame_ms).floor() as usize;
+        let mut i = start_f.min(rms.len());
+        while i < rms.len() {
+            let ok1 = rms[i] >= e_onset;
+            let ok2 = i + 1 >= rms.len() || rms[i + 1] >= e_onset;
+            if ok1 && ok2 {
+                let t = i as f64 * frame_ms;
+                energy_onset_ms = Some(t.max(active_start_ms).min(active_end_ms));
+                break;
+            }
+            i += 1;
+        }
+    }
+
+    Ok(AudioFeatures {
+        duration_ms,
+        active_start_ms,
+        active_end_ms,
+        voiced_start_ms,
+        vowel_start_ms,
+        energy_onset_ms,
+        silent: false,
+        frame_ms,
+        peak_rms,
+        rms,
+        f0_hop_ms: hop_ms,
+        f0: analysis.f0,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OnsetSource {
+    /// Raw stable YIN voiced onset (the classic v1.1 base behaviour).
+    Base,
+    /// Vowel-body onset (voiced + sufficient RMS), with an energy fallback for
+    /// unvoiced / whisper recordings (default/high effort).
+    Vowel,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TimingTune {
+    margin_ms: f64,
+    overlap_ratio: f64,
+    pre_min_ms: f64,
+    pre_max_ms: f64,
+    con_max_ms: f64,
+    ov_min_ms: f64,
+    ov_max_ms: f64,
+}
+
+impl TimingTune {
+    fn base() -> Self {
+        Self {
+            margin_ms: 95.0,
+            overlap_ratio: 0.8,
+            pre_min_ms: 35.0,
+            pre_max_ms: 280.0,
+            con_max_ms: 420.0,
+            ov_min_ms: 10.0,
+            ov_max_ms: 90.0,
+        }
+    }
+}
+
+/// Complete parameter set for one otogen render pass. `base()` reproduces the
+/// classic v1.1 deterministic timing byte-for-byte; default/high effort
+/// passes derive calibrated copies of it (widened preutterance clamps, vowel
+/// onset source, corpus timing priors, sharper sequence boundary search).
+#[derive(Clone, Copy, Debug)]
+struct RenderParams {
+    offset_lead_ms: f64,
+    trailing_pad_ms: f64,
+    refine_onset: bool,
+    /// When a recording has no consonant hint and a measured vowel onset,
+    /// place preutterance on that onset instead of using a fixed fallback.
+    vowel_anchor_lead: bool,
+    trust_lead_ms: f64,
+    onset_source: OnsetSource,
+    cv_tune: TimingTune,
+    vcv_tune: TimingTune,
+    cons_fallback_pre: f64,
+    cons_fallback_con: f64,
+    cons_fallback_ov: f64,
+    vowel_fallback_pre: f64,
+    vowel_fallback_con: f64,
+    vowel_fallback_ov: f64,
+
+    vowel_offset_lead_ms: f64,
+    vowel_pre_ms: f64,
+    vowel_margin_ms: f64,
+    vowel_overlap_ratio: f64,
+
+    onset_voiced_tail_ms: f64,
+    onset_fallback_ms: f64,
+    onset_play_min_ms: f64,
+    onset_play_max_ms: f64,
+    onset_end_pad_ms: f64,
+    onset_con_min_ms: f64,
+    onset_con_max_ms: f64,
+    onset_pre_min_ms: f64,
+    onset_pre_ratio: f64,
+    onset_ov_min_ms: f64,
+    onset_overlap_ratio: f64,
+
+    seg_smooth_radius: usize,
+    seg_half_win_frac: f64,
+    seg_half_win_cap_ms: f64,
+    seg_min_seg_frac: f64,
+    seg_min_seg_ms: f64,
+    seg_dist_weight: f64,
+
+    seq_first_lead_ms: f64,
+    seq_cv_trust_lead_ms: f64,
+    seq_cv_pre_min_ms: f64,
+    seq_cv_pre_max_ms: f64,
+    seq_cv_margin_ms: f64,
+    seq_cv_con_max_ms: f64,
+    seq_cv_ov_min_ms: f64,
+    seq_cv_ov_max_ms: f64,
+    seq_cv_overlap_ratio: f64,
+    seq_cv_short_pre_ms: f64,
+    seq_cv_short_margin_ms: f64,
+    seq_cv_short_overlap_ratio: f64,
+    seq_vowel_pre_ms: f64,
+    seq_vowel_margin_ms: f64,
+    seq_vowel_overlap_ratio: f64,
+
+    seq_vcv_prepad_max_ms: f64,
+    seq_vcv_pre_min_ms: f64,
+    seq_vcv_pre_max_ms: f64,
+    seq_vcv_margin_cons_ms: f64,
+    seq_vcv_margin_vowel_ms: f64,
+    seq_vcv_con_max_ms: f64,
+    seq_vcv_ov_min_ms: f64,
+    seq_vcv_overlap_ratio: f64,
+
+    seq_onset_fallback_ms: f64,
+    seq_onset_play_min_ms: f64,
+    seq_onset_play_max_ms: f64,
+    seq_onset_end_pad_ms: f64,
+    seq_onset_con_min_ms: f64,
+    seq_onset_con_max_ms: f64,
+
+    seq_transition_left_max_ms: f64,
+    seq_transition_right_max_ms: f64,
+    seq_transition_pre_min_ms: f64,
+    seq_transition_pre_max_ms: f64,
+    seq_transition_margin_ms: f64,
+    seq_transition_overlap_ratio: f64,
+
+    seq_trailing_max_ms: f64,
+    seq_trailing_pre_ratio: f64,
+    seq_trailing_pre_min_ms: f64,
+    seq_trailing_pre_max_ms: f64,
+    seq_trailing_overlap_ratio: f64,
+    seq_trailing_con_max_ms: f64,
+}
+
+impl RenderParams {
+    fn base() -> Self {
+        Self {
+            offset_lead_ms: 8.0,
+            trailing_pad_ms: 15.0,
+            refine_onset: false,
+            vowel_anchor_lead: false,
+            trust_lead_ms: 8.0,
+            onset_source: OnsetSource::Base,
+            cv_tune: TimingTune::base(),
+            vcv_tune: TimingTune::base(),
+            cons_fallback_pre: 55.0,
+            cons_fallback_con: 80.0,
+            cons_fallback_ov: 26.0,
+            vowel_fallback_pre: 65.0,
+            vowel_fallback_con: 85.0,
+            vowel_fallback_ov: 32.0,
+
+            vowel_offset_lead_ms: 5.0,
+            vowel_pre_ms: 55.0,
+            vowel_margin_ms: 20.0,
+            vowel_overlap_ratio: 28.0 / 55.0,
+
+            onset_voiced_tail_ms: 8.0,
+            onset_fallback_ms: 90.0,
+            onset_play_min_ms: 35.0,
+            onset_play_max_ms: 300.0,
+            onset_end_pad_ms: 8.0,
+            onset_con_min_ms: 40.0,
+            onset_con_max_ms: 280.0,
+            onset_pre_min_ms: 25.0,
+            onset_pre_ratio: 0.85,
+            onset_ov_min_ms: 10.0,
+            onset_overlap_ratio: 0.8,
+
+            seg_smooth_radius: 2,
+            seg_half_win_frac: 0.25,
+            seg_half_win_cap_ms: 220.0,
+            seg_min_seg_frac: 0.45,
+            seg_min_seg_ms: 50.0,
+            seg_dist_weight: 0.15,
+
+            seq_first_lead_ms: 8.0,
+            seq_cv_trust_lead_ms: 20.0,
+            seq_cv_pre_min_ms: 35.0,
+            seq_cv_pre_max_ms: 240.0,
+            seq_cv_margin_ms: 90.0,
+            seq_cv_con_max_ms: 380.0,
+            seq_cv_ov_min_ms: 10.0,
+            seq_cv_ov_max_ms: 90.0,
+            seq_cv_overlap_ratio: 0.85,
+            seq_cv_short_pre_ms: 60.0,
+            seq_cv_short_margin_ms: 60.0,
+            seq_cv_short_overlap_ratio: 0.8,
+            seq_vowel_pre_ms: 55.0,
+            seq_vowel_margin_ms: 45.0,
+            seq_vowel_overlap_ratio: 0.75,
+
+            seq_vcv_prepad_max_ms: 110.0,
+            seq_vcv_pre_min_ms: 40.0,
+            seq_vcv_pre_max_ms: 140.0,
+            seq_vcv_margin_cons_ms: 95.0,
+            seq_vcv_margin_vowel_ms: 75.0,
+            seq_vcv_con_max_ms: 380.0,
+            seq_vcv_ov_min_ms: 10.0,
+            seq_vcv_overlap_ratio: 0.85,
+
+            seq_onset_fallback_ms: 110.0,
+            seq_onset_play_min_ms: 35.0,
+            seq_onset_play_max_ms: 240.0,
+            seq_onset_end_pad_ms: 8.0,
+            seq_onset_con_min_ms: 40.0,
+            seq_onset_con_max_ms: 240.0,
+
+            seq_transition_left_max_ms: 110.0,
+            seq_transition_right_max_ms: 120.0,
+            seq_transition_pre_min_ms: 35.0,
+            seq_transition_pre_max_ms: 140.0,
+            seq_transition_margin_ms: 30.0,
+            seq_transition_overlap_ratio: 0.9,
+
+            seq_trailing_max_ms: 210.0,
+            seq_trailing_pre_ratio: 0.5,
+            seq_trailing_pre_min_ms: 30.0,
+            seq_trailing_pre_max_ms: 110.0,
+            seq_trailing_overlap_ratio: 0.9,
+            seq_trailing_con_max_ms: 240.0,
+        }
+    }
+
+    /// Audio-only refinement: vowel-body onset anchor, trust short consonant
+    /// leads, and widen preutterance/consonant clamps so long or very short
+    /// consonants are no longer flattened to the base limits.
+    fn audio_refined(wide: bool) -> Self {
+        let mut p = Self::base();
+        p.onset_source = OnsetSource::Vowel;
+        p.refine_onset = true;
+        p.vowel_anchor_lead = true;
+        p.trust_lead_ms = 8.0;
+        p.seq_cv_trust_lead_ms = 8.0;
+        // Wide passes widen the clamps on both sides: they also allow shorter
+        // preutterance/overlap minimums than the standard refined pass, so
+        // very short consonants and dedicated VCV transitions are not clamped
+        // to the same floor as the default refinement (this is what makes the
+        // high-effort wide passes genuinely distinct candidates).
+        let (pre_min, pre_max, con_max) = if wide {
+            (18.0, 420.0, 680.0)
+        } else {
+            (22.0, 340.0, 480.0)
+        };
+        p.cv_tune.pre_min_ms = pre_min;
+        p.cv_tune.pre_max_ms = pre_max;
+        p.cv_tune.con_max_ms = con_max;
+        // Allow small overlap values when the measured preutterance is tiny
+        // (short dedicated-VCV transitions), keeping the learned overlap ratio.
+        p.cv_tune.ov_min_ms = 2.0;
+        p.vcv_tune.pre_min_ms = pre_min;
+        p.vcv_tune.pre_max_ms = pre_max;
+        p.vcv_tune.con_max_ms = con_max;
+        p.vcv_tune.ov_min_ms = 2.0;
+        // Dedicated VCV recordings legitimately have the transition right at
+        // the start of the recorded vowel (small preutterance), so do not
+        // force the CV minimum onto them.
+        p.vcv_tune.pre_min_ms = pre_min.min(8.0);
+        p.vcv_tune.con_max_ms = con_max;
+        if wide {
+            p.onset_play_min_ms = 16.0;
+            p.onset_play_max_ms = 480.0;
+            p.onset_con_min_ms = 16.0;
+            p.onset_con_max_ms = 480.0;
+            p.onset_pre_min_ms = 16.0;
+            p.seq_cv_pre_min_ms = 18.0;
+            p.seq_cv_pre_max_ms = 380.0;
+            p.seq_cv_con_max_ms = 620.0;
+            p.seq_vcv_pre_min_ms = 20.0;
+            p.seq_vcv_pre_max_ms = 200.0;
+            p.seq_vcv_con_max_ms = 620.0;
+            p.seq_onset_play_min_ms = 16.0;
+            p.seq_onset_play_max_ms = 380.0;
+            p.seq_onset_con_min_ms = 16.0;
+            p.seq_onset_con_max_ms = 380.0;
+            p.seq_transition_pre_min_ms = 20.0;
+            p.seq_transition_pre_max_ms = 200.0;
+            p.seq_trailing_con_max_ms = 300.0;
+        } else {
+            p.onset_play_min_ms = 20.0;
+            p.onset_play_max_ms = 360.0;
+            p.onset_con_min_ms = 20.0;
+            p.onset_con_max_ms = 360.0;
+            p.onset_pre_min_ms = 20.0;
+            p.seq_cv_pre_min_ms = 20.0;
+            p.seq_cv_pre_max_ms = 300.0;
+            p.seq_cv_con_max_ms = 480.0;
+            p.seq_vcv_pre_min_ms = 30.0;
+            p.seq_vcv_pre_max_ms = 170.0;
+            p.seq_vcv_con_max_ms = 480.0;
+            p.seq_onset_play_min_ms = 20.0;
+            p.seq_onset_play_max_ms = 320.0;
+            p.seq_onset_con_min_ms = 20.0;
+            p.seq_onset_con_max_ms = 320.0;
+            p.seq_transition_pre_min_ms = 25.0;
+            p.seq_transition_pre_max_ms = 170.0;
+        }
+        p
+    }
+
+    /// Corpus-calibrated pass: audio refinement plus normalized priors learned
+    /// read-only from the user's OpenUtau Singers oto.ini files.
+    fn calibrated(priors: &CorpusPriors, wide: bool) -> Self {
+        let mut p = Self::audio_refined(wide);
+        let cl = |v: f64, lo: f64, hi: f64| v.max(lo).min(hi);
+
+        if let Some(pr) = priors.get(PriorCat::CvMora) {
+            let margin = cl(pr.margin.median, 30.0, 160.0);
+            let ratio = cl(pr.ratio.median, 0.25, 0.92);
+            let pre = cl(pr.pre.median, 30.0, 120.0);
+            p.cv_tune.margin_ms = margin;
+            p.cv_tune.overlap_ratio = ratio;
+            p.cons_fallback_pre = pre;
+            p.cons_fallback_con = pre + margin;
+            p.cons_fallback_ov = (pre * ratio).clamp(10.0, pre);
+            p.seq_cv_margin_ms = margin;
+            p.seq_cv_overlap_ratio = ratio;
+            // This fallback is only taken when `lead_ms < seq_cv_trust_lead_ms`
+            // (voiced onset is right at segment start), so keep it compact
+            // instead of pushing preutterance past the measured onset.
+            p.seq_cv_short_pre_ms = cl(pr.pre.median, 28.0, 55.0);
+            p.seq_cv_short_margin_ms = margin;
+            p.seq_cv_short_overlap_ratio = ratio;
+        }
+        if let Some(pr) = priors.get(PriorCat::CvVowel) {
+            let pre = cl(pr.pre.median, 25.0, 90.0);
+            let margin = cl(pr.margin.median, 8.0, 80.0);
+            let ratio = cl(pr.ratio.median, 0.25, 0.80);
+            p.vowel_fallback_pre = pre;
+            p.vowel_fallback_con = pre + margin;
+            p.vowel_fallback_ov = (pre * ratio).clamp(10.0, pre);
+            p.vowel_pre_ms = pre;
+            p.vowel_margin_ms = margin;
+            p.vowel_overlap_ratio = ratio;
+            p.seq_vowel_pre_ms = cl(pr.pre.median, 25.0, 55.0);
+            p.seq_vowel_margin_ms = margin;
+            p.seq_vowel_overlap_ratio = ratio;
+        }
+        if let Some(pr) = priors.get(PriorCat::Vcv) {
+            let margin = cl(pr.margin.median, 30.0, 160.0);
+            let ratio = cl(pr.ratio.median, 0.25, 0.92);
+            p.vcv_tune.margin_ms = margin;
+            p.vcv_tune.overlap_ratio = ratio;
+            p.seq_vcv_margin_cons_ms = margin;
+            p.seq_vcv_margin_vowel_ms = margin;
+            p.seq_vcv_overlap_ratio = ratio;
+        }
+        if let Some(pr) = priors.get(PriorCat::Cvc) {
+            p.seq_transition_margin_ms = cl(pr.margin.median, 5.0, 80.0);
+            p.seq_transition_overlap_ratio = cl(pr.ratio.median, 0.5, 0.98);
+            p.seq_transition_left_max_ms = cl(pr.pre.median, 70.0, 160.0);
+        }
+        if let Some(pr) = priors.get(PriorCat::Onset) {
+            let ratio_pre = if pr.pre.median > 1.0 {
+                1.0 - cl(pr.margin.median / pr.pre.median, 0.02, 0.35)
+            } else {
+                p.onset_pre_ratio
+            };
+            p.onset_pre_ratio = cl(ratio_pre, 0.6, 0.95);
+            p.onset_overlap_ratio = cl(pr.ratio.median, 0.5, 0.95);
+        }
+        if let Some(pr) = priors.get(PriorCat::Trailing) {
+            let sum = pr.pre.median + pr.margin.median.max(10.0);
+            if sum > 1.0 {
+                p.seq_trailing_pre_ratio = cl(pr.pre.median / sum, 0.3, 0.75);
+            }
+            p.seq_trailing_overlap_ratio = cl(pr.ratio.median, 0.5, 0.98);
+        }
+        p
+    }
+
+    /// High-effort sequence segmentation: wider boundary search window and a
+    /// stronger preference for real RMS dips around the uniform beat grid.
+    fn with_alt_segmentation(mut self) -> Self {
+        self.seg_smooth_radius = 2;
+        self.seg_half_win_frac = 0.32;
+        self.seg_half_win_cap_ms = 320.0;
+        self.seg_dist_weight = 0.30;
+        self
+    }
+}
+
+/// Build the deterministic ordered list of render passes for `effort`.
+/// Prefixes of length 1, 3 and 7 match Low, Default and High exactly, so
+/// quality cost is monotonically non-increasing as pass count increases.
+pub(crate) fn build_pass_params(
+    effort: Effort,
+    priors: &CorpusPriors,
+) -> Vec<(RenderParams, String)> {
+    let target = effort.passes();
+    let mut pass_params: Vec<(RenderParams, String)> = Vec::with_capacity(target);
+    let push = |out: &mut Vec<(RenderParams, String)>, p: RenderParams, name: String| {
+        if out.len() < target {
+            out.push((p, name));
+        }
+    };
+
+    push(&mut pass_params, RenderParams::base(), "base".to_string());
+    push(
+        &mut pass_params,
+        RenderParams::audio_refined(false),
+        "audio-refined".to_string(),
+    );
+    push(
+        &mut pass_params,
+        RenderParams::calibrated(priors, false),
+        "corpus-calibrated".to_string(),
+    );
+    push(
+        &mut pass_params,
+        RenderParams::audio_refined(true),
+        "audio-refined-wide".to_string(),
+    );
+    push(
+        &mut pass_params,
+        RenderParams::calibrated(priors, true),
+        "corpus-calibrated-wide".to_string(),
+    );
+    push(
+        &mut pass_params,
+        RenderParams::audio_refined(false).with_alt_segmentation(),
+        "audio-refined+seg".to_string(),
+    );
+    push(
+        &mut pass_params,
+        RenderParams::calibrated(priors, true).with_alt_segmentation(),
+        "corpus-calibrated-wide+seg".to_string(),
+    );
+
+    // For Custom(N) with N > 7, explore a deterministic grid of segmentation,
+    // onset-lead, margin and overlap refinements so extra passes genuinely
+    // search wider candidates rather than repeating earlier ones.
+    const HALF_WIN_FRACS: [f64; 4] = [0.22, 0.28, 0.34, 0.40];
+    const HALF_WIN_CAPS: [f64; 4] = [220.0, 280.0, 360.0, 440.0];
+    const DIST_WEIGHTS: [f64; 5] = [0.08, 0.15, 0.25, 0.38, 0.50];
+    const SMOOTH_RADII: [usize; 3] = [1, 2, 3];
+    const TRUST_LEADS: [f64; 4] = [6.0, 8.0, 12.0, 16.0];
+    const OFFSET_LEADS: [f64; 3] = [5.0, 8.0, 12.0];
+    const MARGIN_SCALES: [f64; 5] = [0.85, 0.92, 1.0, 1.08, 1.15];
+    const OV_DELTAS: [f64; 5] = [-0.08, -0.04, 0.0, 0.04, 0.08];
+
+    let mut k = 0usize;
+    while pass_params.len() < target {
+        let wide = k & 1 == 1;
+        let use_cal = (k / 2) % 3 != 2;
+        let mut p = if use_cal {
+            RenderParams::calibrated(priors, wide)
+        } else {
+            RenderParams::audio_refined(wide)
+        };
+        p.seg_half_win_frac = HALF_WIN_FRACS[(k * 3) % HALF_WIN_FRACS.len()];
+        p.seg_half_win_cap_ms = HALF_WIN_CAPS[(k + 1) % HALF_WIN_CAPS.len()];
+        p.seg_dist_weight = DIST_WEIGHTS[(k * 2 + 1) % DIST_WEIGHTS.len()];
+        p.seg_smooth_radius = SMOOTH_RADII[k % SMOOTH_RADII.len()];
+        let tl = TRUST_LEADS[(k * 3 + 1) % TRUST_LEADS.len()];
+        p.trust_lead_ms = tl;
+        p.seq_cv_trust_lead_ms = tl;
+        p.offset_lead_ms = OFFSET_LEADS[k % OFFSET_LEADS.len()];
+        p.seq_first_lead_ms = p.offset_lead_ms;
+
+        let ms = MARGIN_SCALES[(k * 2) % MARGIN_SCALES.len()];
+        p.cv_tune.margin_ms = (p.cv_tune.margin_ms * ms).clamp(25.0, 180.0);
+        p.vcv_tune.margin_ms = (p.vcv_tune.margin_ms * ms).clamp(25.0, 180.0);
+        p.seq_cv_margin_ms = (p.seq_cv_margin_ms * ms).clamp(25.0, 180.0);
+        p.seq_vcv_margin_cons_ms = (p.seq_vcv_margin_cons_ms * ms).clamp(25.0, 180.0);
+        p.seq_vcv_margin_vowel_ms = (p.seq_vcv_margin_vowel_ms * ms).clamp(25.0, 180.0);
+
+        let od = OV_DELTAS[(k * 3 + 2) % OV_DELTAS.len()];
+        p.cv_tune.overlap_ratio = (p.cv_tune.overlap_ratio + od).clamp(0.35, 0.95);
+        p.vcv_tune.overlap_ratio = (p.vcv_tune.overlap_ratio + od).clamp(0.35, 0.95);
+        p.seq_cv_overlap_ratio = (p.seq_cv_overlap_ratio + od).clamp(0.35, 0.95);
+        p.seq_vcv_overlap_ratio = (p.seq_vcv_overlap_ratio + od).clamp(0.35, 0.95);
+
+        let label = format!(
+            "{}-tune-{}",
+            if use_cal { "cal" } else { "audio" },
+            pass_params.len() + 1
+        );
+        pass_params.push((p, label));
+        k += 1;
+    }
+    pass_params
+}
+
+fn onset_anchor(f: &AudioFeatures, p: &RenderParams) -> Option<f64> {
+    match p.onset_source {
+        OnsetSource::Base => f.voiced_start_ms,
+        OnsetSource::Vowel => f
+            .vowel_start_ms
+            .or(f.voiced_start_ms)
+            .or(f.energy_onset_ms),
+    }
+}
+
+/// The scoring anchor is the most reliable vowel onset available:
+/// vowel-body onset, then raw YIN onset, then energy onset (whisper banks).
+fn scoring_anchor(f: &AudioFeatures) -> Option<f64> {
+    f.vowel_start_ms
+        .or(f.voiced_start_ms)
+        .or(f.energy_onset_ms)
+}
+
+fn trailing_cut(f: &AudioFeatures, p: &RenderParams) -> f64 {
+    let trailing = (f.duration_ms - f.active_end_ms).max(0.0);
+    if trailing - p.trailing_pad_ms > 10.0 {
+        trailing - p.trailing_pad_ms
+    } else {
+        0.0
+    }
+}
+
+fn clamp_cutoff(f: &AudioFeatures, offset_ms: f64, cutoff_ms: f64, min_len_ms: f64) -> u32 {
+    let max_cut = (f.duration_ms - offset_ms - min_len_ms).max(0.0);
+    cutoff_ms.max(0.0).min(max_cut).round() as u32
+}
+
+/// CV timing for a recording. UTAU `cutoff` is the distance trimmed from the
+/// END of the WAV (not an absolute timestamp), so trailing silence is removed
+/// by setting cutoff to trailing_silence - small pad.
+fn base_timing(
+    f: &AudioFeatures,
+    has_consonant_hint: bool,
+    p: &RenderParams,
+    tune: &TimingTune,
+) -> Timing {
+    if f.silent {
+        return Timing {
+            offset: 0,
+            consonant: 90,
+            cutoff: 0,
+            preutterance: 60,
+            overlap: 30,
+        };
+    }
+    let offset_ms = (f.active_start_ms - p.offset_lead_ms)
+        .max(0.0)
+        .min(f.duration_ms);
+    let voiced = onset_anchor(f, p);
+    let lead_ms = match voiced {
+        Some(v) => (v - offset_ms).max(0.0),
+        None => 0.0,
+    };
+    // Base requires a 25 ms lead before trusting the measured onset. Refined
+    // passes trust a measured consonant lead from 8 ms when the alias already
+    // tells us there is a consonant, so short consonants keep their real
+    // preutterance instead of the 55 ms fallback.
+    let voiced_late = if has_consonant_hint && p.refine_onset {
+        voiced.is_some() && lead_ms >= p.trust_lead_ms
+    } else {
+        lead_ms >= 25.0
+    };
+    let has_consonant = has_consonant_hint || voiced_late;
+    let (pre_ms, con_ms, ov_ms) = if has_consonant && voiced_late {
+        let pre = lead_ms.clamp(tune.pre_min_ms, tune.pre_max_ms);
+        // Consonant region extends past the vowel onset so sustained notes
+        // stay inside the stretchable vowel body.
+        let con = (pre + tune.margin_ms).clamp(pre + 8.0, tune.con_max_ms);
+        let ov = (pre * tune.overlap_ratio)
+            .clamp(tune.ov_min_ms, tune.ov_max_ms)
+            .min(pre);
+        (pre, con, ov)
+    } else if !has_consonant_hint && p.vowel_anchor_lead && voiced.is_some() {
+        // Vowel-only recording: the vowel starts at the measured onset, so
+        // anchor preutterance there with the vowel-alias margin/overlap.
+        let pre = lead_ms.clamp(8.0, 160.0);
+        let con = (pre + p.vowel_margin_ms).clamp(pre + 8.0, tune.con_max_ms);
+        let ov = (pre * p.vowel_overlap_ratio)
+            .clamp(tune.ov_min_ms, tune.ov_max_ms)
+            .min(pre);
+        (pre, con, ov)
+    } else if has_consonant {
+        (
+            p.cons_fallback_pre,
+            p.cons_fallback_con,
+            p.cons_fallback_ov,
+        )
+    } else {
+        (
+            p.vowel_fallback_pre,
+            p.vowel_fallback_con,
+            p.vowel_fallback_ov,
+        )
+    };
+    let cutoff = clamp_cutoff(f, offset_ms, trailing_cut(f, p), con_ms + 40.0);
+    let pre = pre_ms.round() as u32;
+    Timing {
+        offset: offset_ms.round() as u32,
+        consonant: (con_ms.round() as u32).max(pre),
+        cutoff,
+        preutterance: pre,
+        overlap: (ov_ms.round() as u32).min(pre),
+    }
+}
+
+/// Timing for a vowel-only alias extracted from a CV recording: playback
+/// starts at the voiced (vowel) onset and runs to the trimmed tail.
+fn vowel_timing(f: &AudioFeatures, p: &RenderParams) -> Timing {
+    if f.silent {
+        return base_timing(f, false, p, &p.cv_tune);
+    }
+    let start = onset_anchor(f, p).unwrap_or(f.active_start_ms);
+    let offset_ms = (start - p.vowel_offset_lead_ms)
+        .max(0.0)
+        .min(f.duration_ms);
+    let pre = p.vowel_pre_ms;
+    let con = pre + p.vowel_margin_ms;
+    let ov = pre * p.vowel_overlap_ratio;
+    let cutoff = clamp_cutoff(f, offset_ms, trailing_cut(f, p), con + 40.0);
+    Timing {
+        offset: offset_ms.round() as u32,
+        consonant: con.round() as u32,
+        cutoff,
+        preutterance: pre.round() as u32,
+        overlap: ov.round() as u32,
+    }
+}
+
+/// Timing for an initial-consonant alias (`- k`): playback starts at the
+/// active onset and is cut just after the consonant, before the vowel.
+fn onset_timing(f: &AudioFeatures, p: &RenderParams) -> Timing {
+    if f.silent {
+        return base_timing(f, true, p, &p.cv_tune);
+    }
+    let offset_ms = (f.active_start_ms - p.offset_lead_ms)
+        .max(0.0)
+        .min(f.duration_ms);
+    let consonant_end = onset_anchor(f, p)
+        .map(|v| v + p.onset_voiced_tail_ms)
+        .unwrap_or((offset_ms + p.onset_fallback_ms).min(f.active_end_ms));
+    let playable =
+        (consonant_end - offset_ms).clamp(p.onset_play_min_ms, p.onset_play_max_ms);
+    let end_ms = (offset_ms + playable + p.onset_end_pad_ms).min(f.duration_ms);
+    let cutoff = clamp_cutoff(f, offset_ms, f.duration_ms - end_ms, 30.0);
+    let con = playable.clamp(p.onset_con_min_ms, p.onset_con_max_ms);
+    let pre = (con * p.onset_pre_ratio).clamp(p.onset_pre_min_ms, con);
+    let ov = (pre * p.onset_overlap_ratio).clamp(p.onset_ov_min_ms, pre);
+    Timing {
+        offset: offset_ms.round() as u32,
+        consonant: con.round() as u32,
+        cutoff,
+        preutterance: pre.round() as u32,
+        overlap: ov.round() as u32,
+    }
+}
+
+fn oto_lines_from_bytes(bytes: &[u8]) -> Vec<String> {
+    decode_text(bytes)
+        .lines()
+        .map(|l| l.trim_end_matches('\r').to_string())
+        .filter(|l| !l.trim().is_empty())
+        .collect()
+}
+
+fn existing_oto_lines(oto_path: &Path) -> Vec<String> {
+    match fs::read(oto_path) {
+        Ok(bytes) => oto_lines_from_bytes(&bytes),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn line_filename(line: &str) -> Option<String> {
+    let (file_part, _) = line.split_once('=')?;
+    Some(file_part.trim().to_string())
+}
+
+/// Resolve the alias naming mode from `--format`/`--naming`, falling back to
+/// the auto-detected bank script (kana -> Hiragana/Katakana, otherwise Romaji).
+fn resolve_naming(opts: &Options, detected: Option<Script>) -> Naming {
+    if let Some(n) = Naming::from_format(&opts.format) {
+        return n;
+    }
+    match detected {
+        Some(Script::Katakana) => Naming::Katakana,
+        Some(Script::Hiragana) => Naming::Hiragana,
+        _ => Naming::Romaji,
+    }
+}
+
+/// Scripts used for base (CV / mora) aliases in emission order. Pure
+/// `english` keeps the historical romaji fallback for parsed mora aliases.
+fn naming_base_scripts(naming: Naming, roma_script: Script) -> Vec<Script> {
+    match naming {
+        Naming::Romaji | Naming::Kunrei | Naming::English => vec![roma_script],
+        Naming::Hiragana => vec![Script::Hiragana],
+        Naming::Katakana => vec![Script::Katakana],
+        Naming::RomajiHiragana => vec![roma_script, Script::Hiragana],
+        Naming::RomajiHiraganaKatakana => {
+            vec![roma_script, Script::Hiragana, Script::Katakana]
+        }
+    }
+}
+
+fn resolve_vcv_style(opts: &Options, naming: Naming) -> u8 {
+    match opts.vcv_alias {
+        Some(v) => v.clamp(1, VCV_STYLE_MAX),
+        None => match naming {
+            Naming::Hiragana => 1,
+            Naming::Katakana => 8,
+            Naming::RomajiHiragana => 5,
+            Naming::RomajiHiraganaKatakana => 12,
+            Naming::Romaji | Naming::Kunrei | Naming::English => 2,
+        },
+    }
+}
+
+fn resolve_cvvc_style(opts: &Options, naming: Naming) -> u8 {
+    match opts.cvvc_alias {
+        Some(v) => v.clamp(1, CVVC_STYLE_MAX),
+        None => match naming {
+            Naming::Hiragana => 3,
+            Naming::Katakana => 5,
+            Naming::RomajiHiragana => 4,
+            Naming::RomajiHiraganaKatakana => 7,
+            Naming::English => 1,
+            Naming::Romaji | Naming::Kunrei => 2,
+        },
+    }
+}
+
+fn contains_kana(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(
+            c as u32,
+            0x3040..=0x309F | 0x30A0..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9F
+        )
+    })
+}
+
+fn existing_oto_aliases(root: &Path) -> Vec<String> {
+    let oto_path = root.join("oto.ini");
+    existing_oto_lines(&oto_path)
+        .into_iter()
+        .filter_map(|l| {
+            l.split_once('=')
+                .map(|(_, rest)| rest.split(',').next().unwrap_or("").trim().to_string())
+        })
+        .filter(|a| !a.is_empty())
+        .collect()
+}
+
+/// Heuristic bank script detection: candidate aliases (index.csv / WAV
+/// filenames) and any existing oto.ini aliases are counted by script. An
+/// existing oto.ini is strong evidence of the bank's conventional aliases.
+/// Katakana-only banks suggest Katakana; any hiragana presence suggests
+/// Hiragana (classic banks often mix `ヴぁ`-style katakana with hiragana).
+fn detect_bank_script(root: &Path, candidates: &[Candidate]) -> Option<Script> {
+    let mut kana = 0usize;
+    let mut ascii = 0usize;
+    let mut hira_chars = 0usize;
+    let mut kata_chars = 0usize;
+    let mut count = |alias: &str| {
+        if contains_kana(alias) {
+            kana += 1;
+            for ch in alias.chars() {
+                let u = ch as u32;
+                if matches!(u, 0x3041..=0x3096 | 0x309D..=0x309E) {
+                    hira_chars += 1;
+                } else if matches!(u, 0x30A1..=0x30F6 | 0x30FD..=0x30FE) {
+                    kata_chars += 1;
+                }
+            }
+        } else if alias.chars().any(|ch| ch.is_ascii_alphabetic()) {
+            ascii += 1;
+        }
+    };
+    for c in candidates {
+        count(&c.alias_raw);
+    }
+    for a in existing_oto_aliases(root) {
+        count(&a);
+    }
+    if kana > 0 && kana * 4 >= ascii.max(1) {
+        if kata_chars > hira_chars {
+            Some(Script::Katakana)
+        } else {
+            Some(Script::Hiragana)
+        }
+    } else {
+        None
+    }
+}
+
+/// Detect whether a bank's romaji aliases follow Kunrei-shiki spelling
+/// (`si`, `ti`, `tu`, `hu`, `zi`, `sya`, `tya`, ...) rather than Hepburn
+/// (`shi`, `chi`, `tsu`, `fu`, `ji`, `sha`, `cha`, ...). Used only when the
+/// user picks Romaji naming so existing Kunrei banks keep their spelling.
+fn detect_kunrei_bank(root: &Path, candidates: &[Candidate]) -> bool {
+    const KUNREI: &[&str] = &[
+        "si", "ti", "tu", "hu", "zi", "sya", "syu", "sye", "syo", "zya", "zyu", "zye",
+        "zyo", "tya", "tyu", "tye", "tyo", "dya", "dyu", "dye", "dyo", "thi", "the",
+        "tha", "thu", "tho", "dhi", "dhe", "dha", "dhu", "dho", "twu", "dwu",
+    ];
+    const HEPBURN: &[&str] = &[
+        "shi", "chi", "tsu", "fu", "ji", "sha", "shu", "she", "sho", "ja", "ju", "je",
+        "jo", "cha", "chu", "che", "cho", "tsa", "tsi", "tse", "tso",
+    ];
+    let mut kunrei = 0usize;
+    let mut hepburn = 0usize;
+    let mut count = |alias: &str| {
+        let lower = alias.to_ascii_lowercase();
+        for tok in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+            if tok.is_empty() {
+                continue;
+            }
+            if KUNREI.contains(&tok) {
+                kunrei += 1;
+            }
+            if HEPBURN.contains(&tok) {
+                hepburn += 1;
+            }
+        }
+    };
+    for c in candidates {
+        count(&c.alias_raw);
+    }
+    for a in existing_oto_aliases(root) {
+        count(&a);
+    }
+    kunrei > hepburn
+}
+
+/// Auto-detected alias naming suggestion shown in the interactive prompt.
+fn detect_bank_naming(opts: &Options) -> Naming {
+    let mut skipped = Vec::new();
+    let wavs = scan_wavs(&opts.dir, &mut skipped);
+    if wavs.is_empty() {
+        return Naming::Romaji;
+    }
+    let (candidates, _) = build_candidates(&opts.dir, &wavs, &mut skipped);
+    match detect_bank_script(&opts.dir, &candidates) {
+        Some(Script::Katakana) => Naming::Katakana,
+        Some(Script::Hiragana) => Naming::Hiragana,
+        _ => Naming::Romaji,
+    }
+}
+
+fn is_single_ascii(s: &str) -> bool {
+    s.len() == 1 && s.as_bytes()[0].is_ascii_alphabetic()
+}
+
+fn is_vowel_or_n(s: &str) -> bool {
+    matches!(s.to_ascii_lowercase().as_str(), "a" | "i" | "u" | "e" | "o" | "n")
+}
+
+/// Classify an alias as a CVVC-style boundary/phoneme alias
+/// (`- k`, `k a`, `a k`, `a -`, `n k`, ...).
+fn is_cvvc_shaped(alias: &str) -> bool {
+    let t: Vec<&str> = alias.split_whitespace().collect();
+    if t.len() != 2 {
+        return false;
+    }
+    let (a, b) = (t[0], t[1]);
+    if a == "-" {
+        return is_single_ascii(b) && !is_vowel_or_n(b);
+    }
+    if b == "-" {
+        return is_single_ascii(a) && is_vowel_or_n(a);
+    }
+    if is_vowel_or_n(a) {
+        return is_single_ascii(b) && !is_vowel_or_n(b);
+    }
+    if is_single_ascii(a) && !is_vowel_or_n(a) {
+        return is_single_ascii(b) && is_vowel_or_n(b);
+    }
+    false
+}
+
+/// Auto-detect the most likely oto.ini type for a voicebank folder. The
+/// result is only a suggestion shown in the interactive prompt; the user
+/// still chooses CV / VCV / CVVC before rendering.
+fn detect_bank_type(opts: &Options) -> (OtoType, String) {
+    let mut skipped = Vec::new();
+    let wavs = scan_wavs(&opts.dir, &mut skipped);
+    if wavs.is_empty() {
+        return (OtoType::Cv, "no .wav files found yet".to_string());
+    }
+    let (candidates, _) = build_candidates(&opts.dir, &wavs, &mut skipped);
+
+    let mut seq_count = 0usize;
+    let mut seq_has_n = false;
+    let mut seq_count_moras = 0usize;
+    let mut vcv_count = 0usize;
+    let mut cvvc_index = 0usize;
+    let mut single_mora = 0usize;
+    for c in &candidates {
+        let raw = c.alias_raw.trim();
+        let toks: Vec<&str> = raw.split_whitespace().collect();
+        let mut seq_hit = false;
+        if let Some(seq) = parse_mora_sequence(raw) {
+            seq_count += 1;
+            seq_count_moras += seq.len();
+            if seq.iter().any(|m| m.romaji == "n") {
+                seq_has_n = true;
+            }
+            seq_hit = true;
+        }
+        if !seq_hit {
+            let is_dedicated_vcv = parse_vcv_alias(raw).is_some()
+                && (toks.len() >= 2 || raw.starts_with('-') || raw.starts_with('_'));
+            if is_dedicated_vcv {
+                vcv_count += 1;
+            }
+            if parse_mora(raw).is_some() {
+                single_mora += 1;
+            }
+            if c.from_index && is_cvvc_shaped(raw) {
+                cvvc_index += 1;
+            }
+        }
+    }
+
+    let mut oto_cvvc = 0usize;
+    let mut oto_vcv = 0usize;
+    for a in existing_oto_aliases(&opts.dir) {
+        if is_cvvc_shaped(&a) {
+            oto_cvvc += 1;
+        } else if let Some(v) = parse_vcv_alias(&a) {
+            let toks: Vec<&str> = a.split_whitespace().collect();
+            if toks.len() >= 2 && (toks[1] == v.mora.kana || toks[1] == v.mora.romaji || toks.len() == 3)
+            {
+                oto_vcv += 1;
+            }
+        }
+    }
+
+    let path_lower = opts.dir.to_string_lossy().to_ascii_lowercase();
+    let has_path = |needle: &str| {
+        path_lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|p| p == needle)
+    };
+
+    if oto_cvvc > 0 && oto_cvvc >= oto_vcv / 2 {
+        return (
+            OtoType::Cvvc,
+            format!(
+                "existing oto.ini uses CVVC-style aliases (- k, a k, a -, ...; {} matches)",
+                oto_cvvc
+            ),
+        );
+    }
+    if has_path("cvvc") {
+        return (OtoType::Cvvc, "folder name/path mentions CVVC".to_string());
+    }
+    if has_path("vcv") {
+        return (OtoType::Vcv, "folder name/path mentions VCV".to_string());
+    }
+    if vcv_count > 0 && vcv_count >= single_mora && seq_count == 0 {
+        return (
+            OtoType::Vcv,
+            format!("{} VCV-shaped alias recording(s) detected", vcv_count),
+        );
+    }
+    if oto_vcv > oto_cvvc && oto_vcv > 0 {
+        return (
+            OtoType::Vcv,
+            format!("existing oto.ini uses VCV-style aliases ({} matches)", oto_vcv),
+        );
+    }
+    if cvvc_index > 0 {
+        return (
+            OtoType::Cvvc,
+            format!("index.csv contains {} CVVC phoneme alias(es)", cvvc_index),
+        );
+    }
+    if seq_count > 0 {
+        if seq_has_n {
+            return (
+                OtoType::Cvvc,
+                format!(
+                    "{} multi-mora recording(s) (separated or kana sequence; {} moras, CVVC-style N row)",
+                    seq_count, seq_count_moras
+                ),
+            );
+        }
+        return (
+            OtoType::Vcv,
+            format!(
+                "{} multi-mora recording(s) (separated or kana sequence; {} moras)",
+                seq_count, seq_count_moras
+            ),
+        );
+    }
+    if single_mora > 0 {
+        return (
+            OtoType::Cv,
+            format!("{} single-mora recording(s) detected", single_mora),
+        );
+    }
+    (OtoType::Cv, "default suggestion".to_string())
+}
+
+fn kind_flags(kind: OtoType) -> (bool, bool) {
+    match kind {
+        OtoType::Cv => (false, false),
+        OtoType::Vcv => (true, false),
+        OtoType::Cvvc => (false, true),
+        OtoType::VcvCvvc => (true, true),
+    }
+}
+
+/// Scripts included by one VCV / CVVC alias style.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StyleFlags {
+    hira: bool,
+    kata: bool,
+    roma: bool,
+    phon: bool,
+}
+
+impl StyleFlags {
+    const fn new(hira: bool, kata: bool, roma: bool, phon: bool) -> Self {
+        Self {
+            hira,
+            kata,
+            roma,
+            phon,
+        }
+    }
+}
+
+/// VCV style flags. 1..7 keep the classic meanings; 8..15 add Katakana and
+/// combined Hiragana+Katakana / Romaji+Hiragana+Katakana sets.
+fn style_vcv_flags(style: u8) -> StyleFlags {
+    match style {
+        1 => StyleFlags::new(true, false, false, false),
+        2 => StyleFlags::new(false, false, true, false),
+        3 => StyleFlags::new(false, false, false, true),
+        4 => StyleFlags::new(false, false, true, true),
+        5 => StyleFlags::new(true, false, true, false),
+        6 => StyleFlags::new(true, false, false, true),
+        7 => StyleFlags::new(true, false, true, true),
+        8 => StyleFlags::new(false, true, false, false),
+        9 => StyleFlags::new(false, true, false, true),
+        10 => StyleFlags::new(true, true, false, false),
+        11 => StyleFlags::new(true, true, false, true),
+        12 => StyleFlags::new(true, true, true, false),
+        13 => StyleFlags::new(true, true, true, true),
+        14 => StyleFlags::new(false, true, true, false),
+        _ => StyleFlags::new(false, true, true, true), // 15
+    }
+}
+
+/// CVVC style flags. 1..4 keep the classic meanings; 5..8 add Katakana.
+fn style_cvvc_flags(style: u8) -> StyleFlags {
+    match style {
+        1 => StyleFlags::new(false, false, false, true),
+        2 => StyleFlags::new(false, false, true, true),
+        3 => StyleFlags::new(true, false, false, true),
+        4 => StyleFlags::new(true, false, true, true),
+        5 => StyleFlags::new(false, true, false, true),
+        6 => StyleFlags::new(true, true, false, true),
+        7 => StyleFlags::new(true, true, true, true),
+        _ => StyleFlags::new(false, true, true, true), // 8
+    }
+}
+
+/// Base aliases for one candidate in every enabled script. Explicit
+/// single-token aliases are rendered in each selected script (e.g. `si` ->
+/// `し`/`シ`, `か` -> `ka`/`カ`). Explicit multi-token aliases such as `k a`
+/// are kept verbatim and unknown aliases fall back to the raw base alias.
+fn ctx_base_aliases(ctx: &CandCtx, scripts: &[Script]) -> Vec<String> {
+    let is_multi_token = ctx.alias_raw.split_whitespace().count() > 1;
+    if ctx.from_index && is_multi_token {
+        return vec![normalize_alias(&ctx.alias_raw, "sample")];
+    }
+    if let Some(m) = &ctx.mora {
+        let mut out: Vec<String> = Vec::new();
+        for &script in scripts {
+            let a = m.display(script);
+            if !a.is_empty() && !out.contains(&a) {
+                out.push(a);
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    vec![normalize_alias(&ctx.alias_raw, "sample")]
+}
+
+fn unique_base_alias(base_with_suffix: &str, used: &mut HashSet<String>) -> String {
+    if !used.contains(base_with_suffix) {
+        return base_with_suffix.to_string();
+    }
+    let mut n = 1u32;
+    loop {
+        n += 1;
+        let cand = format!("{}_{}", base_with_suffix, n);
+        if !used.contains(&cand) {
+            return cand;
+        }
+    }
+}
+
+/// Mora romaji spelling for the active romaji script (Hepburn or Kunrei).
+fn mora_roma(mora: &Mora, roma_script: Script) -> String {
+    if roma_script == Script::Kunrei {
+        mora.kunrei()
+    } else {
+        mora.romaji.clone()
+    }
+}
+
+/// Consonant token used by phoneme aliases (`- k`, `k a`, `a k`). Kunrei
+/// naming derives it from the Kunrei spelling so `し` becomes `s` (`si`).
+fn mora_phoneme_consonant(mora: &Mora, roma_script: Script) -> String {
+    if roma_script == Script::Kunrei {
+        let r = mora.kunrei();
+        if let Some(v) = mora.vowel() {
+            if r.len() > v.len() && r.ends_with(v) {
+                return r[..r.len() - v.len()].to_string();
+            }
+        }
+    }
+    mora.consonant.clone()
+}
+
+/// Render a preceding-sound token (`-`, `n` or a vowel) for VCV aliases.
+fn prev_text(prev: &str, script: Script) -> String {
+    match script {
+        Script::Romaji | Script::Kunrei => prev.to_string(),
+        Script::Hiragana => match prev {
+            "-" => "-".to_string(),
+            "n" => "ん".to_string(),
+            v => vowel_text(v, Script::Hiragana),
+        },
+        Script::Katakana => match prev {
+            "-" => "-".to_string(),
+            "n" => "ン".to_string(),
+            v => vowel_text(v, Script::Katakana),
+        },
+    }
+}
+
+/// All aliases for one VCV transition in the scripts enabled by a VCV style.
+fn vcv_alias_texts(
+    prev: Option<&str>,
+    mora: &Mora,
+    style: StyleFlags,
+    roma_script: Script,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let p_roma = prev.unwrap_or("-");
+    if style.hira {
+        let p = match prev {
+            None => "-".to_string(),
+            Some(p) => prev_text(p, Script::Hiragana),
+        };
+        out.push(format!("{} {}", p, mora.kana));
+    }
+    if style.kata {
+        let p = match prev {
+            None => "-".to_string(),
+            Some(p) => prev_text(p, Script::Katakana),
+        };
+        out.push(format!("{} {}", p, mora.katakana()));
+    }
+    if style.roma {
+        out.push(format!("{} {}", p_roma, mora_roma(mora, roma_script)));
+    }
+    if style.phon {
+        let alias = if mora.has_consonant() {
+            let cons = mora_phoneme_consonant(mora, roma_script);
+            match mora.vowel() {
+                Some(v) => format!("{} {} {}", p_roma, cons, v),
+                None => format!("{} {}", p_roma, cons),
+            }
+        } else {
+            match mora.vowel() {
+                Some(v) => format!("{} {}", p_roma, v),
+                None => format!("{} {}", p_roma, mora_roma(mora, roma_script)),
+            }
+        };
+        out.push(alias);
+    }
+    out
+}
+
+/// Strict VCV transition aliases for a reference mora (style-dependent).
+fn emit_vcv(
+    sink: &mut GenSink,
+    wav_index: usize,
+    mora: &Mora,
+    style: StyleFlags,
+    roma_script: Script,
+    timing: Timing,
+) {
+    // Japanese VCV includes the moraic nasal `n` (ん) as a preceding sound.
+    let prevs: [Option<&str>; 7] = [
+        None,
+        Some(VOWELS[0]),
+        Some(VOWELS[1]),
+        Some(VOWELS[2]),
+        Some(VOWELS[3]),
+        Some(VOWELS[4]),
+        Some("n"),
+    ];
+    for prev in prevs {
+        for alias in vcv_alias_texts(prev, mora, style, roma_script) {
+            sink.push(wav_index, &alias, timing, 0, TimingRole::Base);
+        }
+    }
+}
+
+/// Dedicated VCV recording aliases (e.g. `a_ka.wav`, `_shi.wav`, `n_ka.wav`,
+/// or an index.csv alias such as `a k a`) rendered in the selected VCV style
+/// instead of expanding all preceding sounds.
+fn vcv_dedicated_aliases(vcv: &VcvAlias, style: StyleFlags, roma_script: Script) -> Vec<String> {
+    vcv_alias_texts(Some(&vcv.prev), &vcv.mora, style, roma_script)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_cvvc(
+    sink: &mut GenSink,
+    wav_index: usize,
+    mora: &Mora,
+    style: StyleFlags,
+    roma_script: Script,
+    exclude: bool,
+    base_t: Timing,
+    vow_t: Timing,
+    ons_t: Timing,
+) {
+    let roma = mora_roma(mora, roma_script);
+    let Some(v) = mora.vowel() else {
+        // Consonant-only mora such as "n".
+        let mut alt = false;
+        if style.hira {
+            sink.push(wav_index, &mora.kana, base_t, 0, TimingRole::Base);
+            alt = true;
+        }
+        if style.kata {
+            sink.push(wav_index, &mora.katakana(), base_t, 0, TimingRole::Base);
+            alt = true;
+        }
+        if style.roma {
+            sink.push(wav_index, &roma, base_t, 0, TimingRole::Base);
+            alt = true;
+        }
+        let cons = mora_phoneme_consonant(mora, roma_script);
+        if style.phon && !(exclude && alt) {
+            sink.push(wav_index, &cons, base_t, 0, TimingRole::Base);
+        }
+        if mora.has_consonant() {
+            sink.push(
+                wav_index,
+                &format!("- {}", cons),
+                ons_t,
+                0,
+                TimingRole::Onset,
+            );
+        }
+        return;
+    };
+
+    if !mora.has_consonant() {
+        // Vowel-only recording: full alias / standalone vowel alias coincide.
+        let vp = 2;
+        let mut alt = false;
+        if style.hira {
+            sink.push(wav_index, &mora.kana, base_t, vp, TimingRole::Base);
+            alt = true;
+        }
+        if style.kata {
+            sink.push(wav_index, &mora.katakana(), base_t, vp, TimingRole::Base);
+            alt = true;
+        }
+        if style.roma {
+            sink.push(wav_index, &roma, base_t, vp, TimingRole::Base);
+        } else if style.phon && !(exclude && alt) {
+            sink.push(wav_index, &roma, base_t, vp, TimingRole::Base);
+        }
+        sink.push(
+            wav_index,
+            &format!("{} -", v),
+            vow_t,
+            vp,
+            TimingRole::Vowel,
+        );
+        return;
+    }
+
+    // CV recording: consonant + vowel transition aliases.
+    let vp = 1;
+    let cons = mora_phoneme_consonant(mora, roma_script);
+    let mut alt = false;
+    if style.hira {
+        sink.push(wav_index, &mora.kana, base_t, 0, TimingRole::Base);
+        alt = true;
+    }
+    if style.kata {
+        sink.push(wav_index, &mora.katakana(), base_t, 0, TimingRole::Base);
+        alt = true;
+    }
+    if style.roma {
+        sink.push(wav_index, &roma, base_t, 0, TimingRole::Base);
+        alt = true;
+    }
+    if style.phon && !(exclude && alt) {
+        sink.push(
+            wav_index,
+            &format!("{} {}", cons, v),
+            base_t,
+            0,
+            TimingRole::Base,
+        );
+    }
+
+    // Standalone vowel alias (owned by a vowel-only recording when present).
+    let mut alt_v = false;
+    if style.hira {
+        sink.push(
+            wav_index,
+            &vowel_text(v, Script::Hiragana),
+            vow_t,
+            vp,
+            TimingRole::Vowel,
+        );
+        alt_v = true;
+    }
+    if style.kata {
+        sink.push(
+            wav_index,
+            &vowel_text(v, Script::Katakana),
+            vow_t,
+            vp,
+            TimingRole::Vowel,
+        );
+        alt_v = true;
+    }
+    if style.roma {
+        sink.push(wav_index, v, vow_t, vp, TimingRole::Vowel);
+    } else if style.phon && !(exclude && alt_v) {
+        sink.push(wav_index, v, vow_t, vp, TimingRole::Vowel);
+    }
+
+    // Initial consonant and trailing vowel boundary aliases.
+    sink.push(
+        wav_index,
+        &format!("- {}", cons),
+        ons_t,
+        0,
+        TimingRole::Onset,
+    );
+    sink.push(
+        wav_index,
+        &format!("{} -", v),
+        vow_t,
+        vp,
+        TimingRole::Vowel,
+    );
+}
+
+/// Split a multi-mora recording into `count` `(start_ms, end_ms)` segments
+/// inside its active region, snapping internal boundaries to nearby RMS energy
+/// dips around uniform beat spacing.
+fn segment_mora_audio(f: &AudioFeatures, count: usize, p: &RenderParams) -> Vec<(f64, f64)> {
+    if count == 0 {
+        return Vec::new();
+    }
+    if count == 1 {
+        return vec![(f.active_start_ms, f.active_end_ms)];
+    }
+    let (start, end) = if f.silent || f.active_end_ms <= f.active_start_ms {
+        (0.0, f.duration_ms)
+    } else {
+        (f.active_start_ms, f.active_end_ms)
+    };
+    let span = (end - start).max(1.0);
+    let step = span / count as f64;
+
+    if f.silent || f.rms.is_empty() || f.peak_rms <= 0.0 || f.frame_ms <= 0.0 {
+        return (0..count)
+            .map(|i| (start + i as f64 * step, start + (i + 1) as f64 * step))
+            .collect();
+    }
+
+    // Lightly smooth RMS (~10 ms window) so single-sample transients don't skew
+    // boundary snapping.
+    let n = f.rms.len();
+    let rad = p.seg_smooth_radius.max(1);
+    let mut smooth = vec![0.0f64; n];
+    for i in 0..n {
+        let a = i.saturating_sub(rad);
+        let b = (i + rad + 1).min(n);
+        let sum: f64 = f.rms[a..b].iter().sum();
+        smooth[i] = sum / (b - a) as f64;
+    }
+
+    let mut bounds = Vec::with_capacity(count + 1);
+    bounds.push(start);
+    let half_win = (step * p.seg_half_win_frac).min(p.seg_half_win_cap_ms);
+    let min_seg = (step * p.seg_min_seg_frac).max(p.seg_min_seg_ms);
+    for i in 1..count {
+        let center = start + i as f64 * step;
+        let prev = *bounds.last().unwrap_or(&start);
+        let lo = (center - half_win).max(prev + min_seg);
+        let hi = (center + half_win).min(end - min_seg * (count - i) as f64);
+        let best = if hi <= lo {
+            center.clamp(prev, end)
+        } else {
+            let fi_lo = ((lo / f.frame_ms).floor() as usize).min(n - 1);
+            let fi_hi = ((hi / f.frame_ms).ceil() as usize).min(n - 1);
+            let mut best_t = center.clamp(lo, hi);
+            let mut best_score = f64::INFINITY;
+            for fi in fi_lo..=fi_hi {
+                let t = (fi as f64 + 0.5) * f.frame_ms;
+                let norm_e = smooth[fi] / f.peak_rms;
+                let dist = (t - center) / half_win.max(1.0);
+                let score = norm_e + p.seg_dist_weight * dist * dist;
+                if score < best_score {
+                    best_score = score;
+                    best_t = t;
+                }
+            }
+            best_t.clamp(lo, hi)
+        };
+        bounds.push(best);
+    }
+    bounds.push(end);
+
+    (0..count).map(|i| (bounds[i], bounds[i + 1])).collect()
+}
+
+fn local_voiced_onset_ms(f: &AudioFeatures, seg_start: f64, seg_end: f64) -> Option<f64> {
+    if f.f0.is_empty() || f.f0_hop_ms <= 0.0 {
+        return None;
+    }
+    let search_end = (seg_start + ((seg_end - seg_start) * 0.55).min(260.0)).min(seg_end);
+    let mut i = ((seg_start / f.f0_hop_ms).floor() as usize).min(f.f0.len());
+    let i_end = ((search_end / f.f0_hop_ms).ceil() as usize).min(f.f0.len());
+    while i < i_end {
+        if f.f0[i] > 0.0 {
+            let ok1 = i + 1 >= f.f0.len() || f.f0[i + 1] > 0.0;
+            if ok1 {
+                return Some((i as f64 * f.f0_hop_ms).clamp(seg_start, seg_end));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn seq_mora_timing(
+    f: &AudioFeatures,
+    seg_start: f64,
+    seg_end: f64,
+    is_first: bool,
+    has_cons: bool,
+    p: &RenderParams,
+) -> Timing {
+    let offset_ms = if is_first {
+        (seg_start - p.seq_first_lead_ms)
+            .max(0.0)
+            .min(f.duration_ms)
+    } else {
+        seg_start.max(0.0).min(f.duration_ms)
+    };
+    let seg_len = (seg_end - offset_ms).max(40.0);
+    let lead_ms = local_voiced_onset_ms(f, seg_start, seg_end)
+        .map(|v| (v - offset_ms).max(0.0))
+        .unwrap_or(0.0);
+    let (pre_ms, con_ms, ov_ms) = if has_cons && lead_ms >= p.seq_cv_trust_lead_ms {
+        let pre = lead_ms.clamp(
+            p.seq_cv_pre_min_ms,
+            (seg_len * 0.45).max(40.0).min(p.seq_cv_pre_max_ms),
+        );
+        let con = (pre + p.seq_cv_margin_ms).clamp(
+            pre + 8.0,
+            (seg_len * 0.75).max(pre + 8.0).min(p.seq_cv_con_max_ms),
+        );
+        let ov = (pre * p.seq_cv_overlap_ratio)
+            .clamp(p.seq_cv_ov_min_ms, p.seq_cv_ov_max_ms)
+            .min(pre);
+        (pre, con, ov)
+    } else if has_cons {
+        let pre = p.seq_cv_short_pre_ms.min(seg_len * 0.35);
+        let con = (pre + p.seq_cv_short_margin_ms)
+            .clamp(pre + 8.0, (seg_len * 0.7).max(pre + 8.0));
+        let ov = (pre * p.seq_cv_short_overlap_ratio).clamp(10.0, pre);
+        (pre, con, ov)
+    } else {
+        let pre = p.seq_vowel_pre_ms.min(seg_len * 0.35);
+        let con = (pre + p.seq_vowel_margin_ms)
+            .clamp(pre + 8.0, (seg_len * 0.65).max(pre + 8.0));
+        let ov = (pre * p.seq_vowel_overlap_ratio).clamp(10.0, pre);
+        (pre, con, ov)
+    };
+    let cutoff = clamp_cutoff(
+        f,
+        offset_ms,
+        f.duration_ms - seg_end,
+        (con_ms + 30.0).min(seg_len * 0.9),
+    );
+    let pre = pre_ms.round() as u32;
+    Timing {
+        offset: offset_ms.round() as u32,
+        consonant: (con_ms.round() as u32).max(pre),
+        cutoff,
+        preutterance: pre,
+        overlap: (ov_ms.round() as u32).min(pre),
+    }
+}
+
+fn seq_vcv_timing(
+    f: &AudioFeatures,
+    prev_start: f64,
+    seg_start: f64,
+    seg_end: f64,
+    is_first: bool,
+    has_cons: bool,
+    p: &RenderParams,
+) -> Timing {
+    if is_first {
+        return seq_mora_timing(f, seg_start, seg_end, true, has_cons, p);
+    }
+    let pre_pad = p
+        .seq_vcv_prepad_max_ms
+        .min((seg_start - prev_start).max(40.0) * 0.25);
+    let offset_ms = (seg_start - pre_pad).max(0.0).min(f.duration_ms);
+    let pre_ms = pre_pad.clamp(p.seq_vcv_pre_min_ms, p.seq_vcv_pre_max_ms);
+    let ov_ms = (pre_ms * p.seq_vcv_overlap_ratio)
+        .clamp(p.seq_vcv_ov_min_ms, pre_ms);
+    let seg_len = (seg_end - offset_ms).max(40.0);
+    let extra = if has_cons {
+        p.seq_vcv_margin_cons_ms
+    } else {
+        p.seq_vcv_margin_vowel_ms
+    };
+    let con_ms = (pre_ms + extra).clamp(
+        pre_ms + 8.0,
+        (seg_len * 0.8).max(pre_ms + 8.0).min(p.seq_vcv_con_max_ms),
+    );
+    let cutoff = clamp_cutoff(
+        f,
+        offset_ms,
+        f.duration_ms - seg_end,
+        (con_ms + 20.0).min(seg_len * 0.9),
+    );
+    let pre = pre_ms.round() as u32;
+    Timing {
+        offset: offset_ms.round() as u32,
+        consonant: (con_ms.round() as u32).max(pre),
+        cutoff,
+        preutterance: pre,
+        overlap: (ov_ms.round() as u32).min(pre),
+    }
+}
+
+fn seq_onset_timing(
+    f: &AudioFeatures,
+    seg_start: f64,
+    seg_end: f64,
+    p: &RenderParams,
+) -> Timing {
+    let offset_ms = (seg_start - p.seq_first_lead_ms)
+        .max(0.0)
+        .min(f.duration_ms);
+    let seg_len = (seg_end - offset_ms).max(40.0);
+    let consonant_end = local_voiced_onset_ms(f, seg_start, seg_end)
+        .map(|v| v + p.onset_voiced_tail_ms)
+        .unwrap_or((offset_ms + p.seq_onset_fallback_ms).min(seg_end));
+    let playable = (consonant_end - offset_ms).clamp(
+        p.seq_onset_play_min_ms,
+        (seg_len * 0.45).max(40.0).min(p.seq_onset_play_max_ms),
+    );
+    let end_ms = (offset_ms + playable + p.seq_onset_end_pad_ms)
+        .min(seg_end)
+        .min(f.duration_ms);
+    let cutoff = clamp_cutoff(f, offset_ms, f.duration_ms - end_ms, 30.0);
+    let con = playable.clamp(p.seq_onset_con_min_ms, p.seq_onset_con_max_ms);
+    let pre = (con * p.onset_pre_ratio).clamp(p.onset_pre_min_ms, con);
+    let ov = (pre * p.onset_overlap_ratio).clamp(p.onset_ov_min_ms, pre);
+    Timing {
+        offset: offset_ms.round() as u32,
+        consonant: con.round() as u32,
+        cutoff,
+        preutterance: pre.round() as u32,
+        overlap: ov.round() as u32,
+    }
+}
+
+fn seq_transition_timing(
+    f: &AudioFeatures,
+    boundary_ms: f64,
+    prev_start: f64,
+    next_end: f64,
+    p: &RenderParams,
+) -> Timing {
+    let left_span = (boundary_ms - prev_start).max(40.0);
+    let right_span = (next_end - boundary_ms).max(40.0);
+    let offset_ms = (boundary_ms - p.seq_transition_left_max_ms.min(left_span * 0.35))
+        .max(0.0)
+        .min(f.duration_ms);
+    let end_ms = (boundary_ms + p.seq_transition_right_max_ms.min(right_span * 0.4))
+        .max(offset_ms + 40.0)
+        .min(f.duration_ms);
+    let pre_ms =
+        (boundary_ms - offset_ms).clamp(p.seq_transition_pre_min_ms, p.seq_transition_pre_max_ms);
+    let ov_ms =
+        (pre_ms * p.seq_transition_overlap_ratio).clamp(10.0, pre_ms);
+    let con_ms = (pre_ms + p.seq_transition_margin_ms)
+        .clamp(pre_ms + 5.0, (end_ms - offset_ms).max(pre_ms + 5.0));
+    let cutoff = clamp_cutoff(f, offset_ms, f.duration_ms - end_ms, 30.0);
+    let pre = pre_ms.round() as u32;
+    Timing {
+        offset: offset_ms.round() as u32,
+        consonant: (con_ms.round() as u32).max(pre),
+        cutoff,
+        preutterance: pre,
+        overlap: (ov_ms.round() as u32).min(pre),
+    }
+}
+
+fn seq_trailing_timing(
+    f: &AudioFeatures,
+    seg_start: f64,
+    seg_end: f64,
+    p: &RenderParams,
+) -> Timing {
+    let seg_len = (seg_end - seg_start).max(40.0);
+    let tail = p.seq_trailing_max_ms.min(seg_len * 0.45);
+    let offset_ms = (seg_end - tail).max(seg_start).max(0.0).min(f.duration_ms);
+    let pre_ms = (tail * p.seq_trailing_pre_ratio)
+        .clamp(p.seq_trailing_pre_min_ms, p.seq_trailing_pre_max_ms);
+    let ov_ms =
+        (pre_ms * p.seq_trailing_overlap_ratio).clamp(10.0, pre_ms);
+    let con_ms = tail.clamp(pre_ms, p.seq_trailing_con_max_ms);
+    let cutoff = clamp_cutoff(f, offset_ms, f.duration_ms - seg_end, 30.0);
+    let pre = pre_ms.round() as u32;
+    Timing {
+        offset: offset_ms.round() as u32,
+        consonant: (con_ms.round() as u32).max(pre),
+        cutoff,
+        preutterance: pre,
+        overlap: (ov_ms.round() as u32).min(pre),
+    }
+}
+
+fn mora_end_sound(m: &Mora) -> &str {
+    if let Some(v) = m.vowel() {
+        v
+    } else if m.has_consonant() {
+        &m.consonant
+    } else {
+        &m.romaji
+    }
+}
+
+fn seq_mora_end_sound(mora: &Mora, roma_script: Script) -> String {
+    if let Some(v) = mora.vowel() {
+        v.to_string()
+    } else if mora.has_consonant() {
+        mora_phoneme_consonant(mora, roma_script)
+    } else {
+        mora_roma(mora, roma_script)
+    }
+}
+
+fn seq_mora_onset_sound(mora: &Mora, roma_script: Script) -> String {
+    if mora.has_consonant() {
+        mora_phoneme_consonant(mora, roma_script)
+    } else if let Some(v) = mora.vowel() {
+        v.to_string()
+    } else {
+        mora_roma(mora, roma_script)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_seq_vcv(
+    sink: &mut GenSink,
+    wav_index: usize,
+    moras: &[Mora],
+    segs: &[(f64, f64)],
+    f: &AudioFeatures,
+    style: StyleFlags,
+    roma_script: Script,
+    p: &RenderParams,
+) {
+    for (k, mora) in moras.iter().enumerate() {
+        let (s_k, e_k) = segs[k];
+        let prev = if k == 0 {
+            None
+        } else {
+            Some(mora_end_sound(&moras[k - 1]))
+        };
+        let prev_start = if k == 0 { s_k } else { segs[k - 1].0 };
+        let t = seq_vcv_timing(f, prev_start, s_k, e_k, k == 0, mora.has_consonant(), p);
+        let role = if k == 0 {
+            TimingRole::SeqMora
+        } else {
+            TimingRole::SeqVcv
+        };
+        for alias in vcv_alias_texts(prev, mora, style, roma_script) {
+            sink.push_seq(wav_index, &alias, t, role);
+        }
+    }
+    if let Some(last) = moras.last() {
+        let last_i = moras.len() - 1;
+        let tail_t = seq_trailing_timing(f, segs[last_i].0, segs[last_i].1, p);
+        sink.push_seq(
+            wav_index,
+            &format!("{} -", seq_mora_end_sound(last, roma_script)),
+            tail_t,
+            TimingRole::SeqTrailing,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_seq_cvvc(
+    sink: &mut GenSink,
+    wav_index: usize,
+    moras: &[Mora],
+    segs: &[(f64, f64)],
+    f: &AudioFeatures,
+    style: StyleFlags,
+    roma_script: Script,
+    exclude: bool,
+    p: &RenderParams,
+) {
+    if moras.is_empty() {
+        return;
+    }
+
+    // Initial onset alias (`- k` for consonant-initial, `- a` for vowel-initial).
+    let first = &moras[0];
+    let ons_t = seq_onset_timing(f, segs[0].0, segs[0].1, p);
+    if first.has_consonant() || first.vowel().is_some() {
+        sink.push_seq(
+            wav_index,
+            &format!("- {}", seq_mora_onset_sound(first, roma_script)),
+            ons_t,
+            TimingRole::SeqOnset,
+        );
+    }
+
+    for (k, mora) in moras.iter().enumerate() {
+        let (s_k, e_k) = segs[k];
+        let base_t = seq_mora_timing(f, s_k, e_k, k == 0, mora.has_consonant(), p);
+
+        let mut alt = false;
+        if style.hira {
+            sink.push_seq(wav_index, &mora.kana, base_t, TimingRole::SeqMora);
+            alt = true;
+        }
+        if style.kata {
+            sink.push_seq(
+                wav_index,
+                &mora.katakana(),
+                base_t,
+                TimingRole::SeqMora,
+            );
+            alt = true;
+        }
+        if style.roma {
+            sink.push_seq(
+                wav_index,
+                &mora_roma(mora, roma_script),
+                base_t,
+                TimingRole::SeqMora,
+            );
+            alt = true;
+        }
+        if style.phon && !(exclude && alt) {
+            let ph = if mora.has_consonant() {
+                let cons = mora_phoneme_consonant(mora, roma_script);
+                match mora.vowel() {
+                    Some(v) => format!("{} {}", cons, v),
+                    None => cons,
+                }
+            } else {
+                mora_roma(mora, roma_script)
+            };
+            sink.push_seq(wav_index, &ph, base_t, TimingRole::SeqMora);
+        }
+
+        // Inter-mora VC / VV transition alias (e.g. `a k`, `a a`, `n k`).
+        if k + 1 < moras.len() {
+            let next = &moras[k + 1];
+            let next_start = seq_mora_onset_sound(next, roma_script);
+            let prev_end = seq_mora_end_sound(mora, roma_script);
+            let tr_t =
+                seq_transition_timing(f, segs[k + 1].0, s_k, segs[k + 1].1, p);
+            sink.push_seq(
+                wav_index,
+                &format!("{} {}", prev_end, next_start),
+                tr_t,
+                TimingRole::SeqTransition,
+            );
+        }
+    }
+
+    // Trailing release alias (`a -` or `n -`).
+    let last_i = moras.len() - 1;
+    let last = &moras[last_i];
+    let tail_t = seq_trailing_timing(f, segs[last_i].0, segs[last_i].1, p);
+    sink.push_seq(
+        wav_index,
+        &format!("{} -", seq_mora_end_sound(last, roma_script)),
+        tail_t,
+        TimingRole::SeqTrailing,
+    );
+}
+
+/// Generate `oto.ini` in `opts.dir` using the explicitly selected type, or CV
+/// when no type was selected.
+/// Immutable inputs shared by every otogen render pass. Rebuilding the alias
+/// set for another effort pass reuses the analysed audio features and never
+/// re-reads WAV files or touches disk.
+struct RenderCtx<'a> {
+    opts: &'a Options,
+    kind: OtoType,
+    /// Scripts for base (CV / mora) aliases, in emission order.
+    base_scripts: Vec<Script>,
+    /// Romaji script for generated VCV/CVVC aliases (Hepburn or Kunrei).
+    roma_script: Script,
+    vcv_style: StyleFlags,
+    cvvc_style: StyleFlags,
+    effective_exclude: bool,
+    want_vcv: bool,
+    want_cvvc: bool,
+    contexts: &'a [CandCtx],
+    features: &'a [Option<AudioFeatures>],
+    failed: &'a [bool],
+    is_seq_wav: &'a [bool],
+}
+
+/// Build the full alias/timing set for one render pass. The base parameters
+/// reproduce the classic v1.1 output exactly.
+fn render_specs(rc: &RenderCtx, p: &RenderParams) -> Vec<EntrySpec> {
+    let opts = rc.opts;
+    let mut specs: Vec<EntrySpec> = Vec::new();
+    let mut used_base: HashSet<String> = HashSet::new();
+
+    // Pass 1: base / CV aliases from index.csv or filename stems.
+    for ctx in rc.contexts {
+        if rc.failed[ctx.wav_index] {
+            continue;
+        }
+        let Some(f) = rc.features[ctx.wav_index].as_ref() else {
+            continue;
+        };
+        if let Some(seq) = &ctx.seq {
+            if rc.kind == OtoType::Cv {
+                let segs = segment_mora_audio(f, seq.len(), p);
+                for (k, mora) in seq.iter().enumerate() {
+                    let (s_k, e_k) = segs[k];
+                    let t = seq_mora_timing(f, s_k, e_k, k == 0, mora.has_consonant(), p);
+                    // Sequence entries keep every repeated mora (e.g. three
+                    // `か` in ka-ki-ku-ke-ko-ka-N-ka.wav) with its own timing;
+                    // they are not renamed to `_2`/`_3`. Multi-script naming
+                    // emits one alias per selected script with the same timing.
+                    for &script in &rc.base_scripts {
+                        let alias = format_alias_value(
+                            &normalize_alias(&mora.display(script), "sample"),
+                            &opts.suffix,
+                        );
+                        specs.push(EntrySpec {
+                            wav_index: ctx.wav_index,
+                            alias,
+                            timing: t,
+                            priority: 0,
+                            role: TimingRole::SeqMora,
+                        });
+                    }
+                }
+            }
+            continue;
+        }
+        let has_cons_hint = ctx
+            .mora
+            .as_ref()
+            .or_else(|| ctx.vcv.as_ref().map(|v| &v.mora))
+            .map(|m| m.has_consonant())
+            .unwrap_or(false);
+        // Dedicated VCV recordings (mora-less `a_ka.wav` entries) use the VCV
+        // timing tune; ordinary CV recordings use the CV tune.
+        let tune = if ctx.vcv.is_some() && ctx.mora.is_none() {
+            &p.vcv_tune
+        } else {
+            &p.cv_tune
+        };
+        let base_t = base_timing(f, has_cons_hint, p, tune);
+        let mut base_aliases: Vec<String> = Vec::new();
+        match rc.kind {
+            OtoType::Cv => {
+                base_aliases.extend(ctx_base_aliases(ctx, &rc.base_scripts));
+            }
+            OtoType::Vcv => {
+                if let Some(vcv) = &ctx.vcv {
+                    // Dedicated VCV recording: normalize its alias (e.g.
+                    // `a_ka`/`a_ka.wav` -> `a ka` or `あ か`) rather than
+                    // expanding it into every preceding sound.
+                    base_aliases.extend(vcv_dedicated_aliases(
+                        vcv,
+                        rc.vcv_style,
+                        rc.roma_script,
+                    ));
+                } else if ctx.mora.is_none() {
+                    base_aliases.push(normalize_alias(&ctx.alias_raw, "sample"));
+                } else {
+                    base_aliases.extend(ctx_base_aliases(ctx, &rc.base_scripts));
+                }
+            }
+            OtoType::Cvvc => {
+                if ctx.mora.is_none() {
+                    if let Some(vcv) = &ctx.vcv {
+                        base_aliases.extend(vcv_dedicated_aliases(
+                            vcv,
+                            rc.vcv_style,
+                            rc.roma_script,
+                        ));
+                    } else {
+                        base_aliases.push(normalize_alias(&ctx.alias_raw, "sample"));
+                    }
+                }
+            }
+            OtoType::VcvCvvc => {
+                if let Some(vcv) = &ctx.vcv {
+                    base_aliases.extend(vcv_dedicated_aliases(
+                        vcv,
+                        rc.vcv_style,
+                        rc.roma_script,
+                    ));
+                } else if ctx.mora.is_none() {
+                    base_aliases.push(normalize_alias(&ctx.alias_raw, "sample"));
+                } else {
+                    base_aliases.extend(ctx_base_aliases(ctx, &rc.base_scripts));
+                }
+            }
+        }
+        for ba in base_aliases {
+            let with_suffix = format_alias_value(&normalize_alias(&ba, "sample"), &opts.suffix);
+            let final_alias = unique_base_alias(&with_suffix, &mut used_base);
+            used_base.insert(final_alias.clone());
+            specs.push(EntrySpec {
+                wav_index: ctx.wav_index,
+                alias: final_alias,
+                timing: base_t,
+                priority: 0,
+                role: TimingRole::Base,
+            });
+        }
+    }
+
+    // Pass 2: generated VCV / CVVC aliases.
+    let mut sink = GenSink {
+        specs,
+        gen_owner: HashMap::new(),
+        used_base,
+        suffix: opts.suffix.clone(),
+    };
+    if rc.want_vcv || rc.want_cvvc {
+        for ctx in rc.contexts {
+            if rc.failed[ctx.wav_index] {
+                continue;
+            }
+            let Some(f) = rc.features[ctx.wav_index].as_ref() else {
+                continue;
+            };
+            if let Some(seq) = &ctx.seq {
+                let segs = segment_mora_audio(f, seq.len(), p);
+                if rc.want_vcv {
+                    emit_seq_vcv(
+                        &mut sink,
+                        ctx.wav_index,
+                        seq,
+                        &segs,
+                        f,
+                        rc.vcv_style,
+                        rc.roma_script,
+                        p,
+                    );
+                }
+                if rc.want_cvvc {
+                    emit_seq_cvvc(
+                        &mut sink,
+                        ctx.wav_index,
+                        seq,
+                        &segs,
+                        f,
+                        rc.cvvc_style,
+                        rc.roma_script,
+                        rc.effective_exclude,
+                        p,
+                    );
+                }
+                continue;
+            }
+            if rc.want_vcv && ctx.vcv.is_none() {
+                if let Some(mora) = ctx.mora.as_ref() {
+                    let base_t = base_timing(f, mora.has_consonant(), p, &p.vcv_tune);
+                    emit_vcv(
+                        &mut sink,
+                        ctx.wav_index,
+                        mora,
+                        rc.vcv_style,
+                        rc.roma_script,
+                        base_t,
+                    );
+                }
+            }
+            // A dedicated VCV alias (`a ka`, `n あ`, ...) has no CV mora and
+            // is not expanded here; the ambiguous `n a` entry parses as な
+            // and therefore can still provide CVVC aliases.
+            if rc.want_cvvc {
+                if let Some(mora) = ctx.mora.as_ref() {
+                    let base_t = base_timing(f, mora.has_consonant(), p, &p.cv_tune);
+                    let vow_t = vowel_timing(f, p);
+                    let ons_t = onset_timing(f, p);
+                    emit_cvvc(
+                        &mut sink,
+                        ctx.wav_index,
+                        mora,
+                        rc.cvvc_style,
+                        rc.roma_script,
+                        opts.exclude,
+                        base_t,
+                        vow_t,
+                        ons_t,
+                    );
+                }
+            }
+        }
+    }
+    let mut specs = sink.specs;
+    specs.sort_by(|a, b| {
+        a.wav_index.cmp(&b.wav_index).then_with(|| {
+            if rc.is_seq_wav[a.wav_index] {
+                a.timing
+                    .offset
+                    .cmp(&b.timing.offset)
+                    .then_with(|| a.alias.to_lowercase().cmp(&b.alias.to_lowercase()))
+                    .then_with(|| a.alias.cmp(&b.alias))
+            } else {
+                a.alias
+                    .to_lowercase()
+                    .cmp(&b.alias.to_lowercase())
+                    .then_with(|| a.alias.cmp(&b.alias))
+            }
+        })
+    });
+    specs
+}
+
+/// Segmentation quality term for continuous multi-mora recordings: lower RMS
+/// at internal boundaries is better, with a mild pull toward the uniform beat
+/// grid. Passes that only change single-recording timing keep the same value.
+fn segmentation_cost(rc: &RenderCtx, p: &RenderParams) -> f64 {
+    let mut cost = 0.0f64;
+    for ctx in rc.contexts {
+        if rc.failed[ctx.wav_index] {
+            continue;
+        }
+        let Some(seq) = &ctx.seq else { continue };
+        if seq.len() < 2 {
+            continue;
+        }
+        let Some(f) = rc.features[ctx.wav_index].as_ref() else {
+            continue;
+        };
+        if f.silent || f.rms.is_empty() || f.peak_rms <= 0.0 || f.frame_ms <= 0.0 {
+            continue;
+        }
+        let segs = segment_mora_audio(f, seq.len(), p);
+        let n = f.rms.len();
+        let rad = p.seg_smooth_radius.max(1);
+        let mut smooth = vec![0.0f64; n];
+        for i in 0..n {
+            let a = i.saturating_sub(rad);
+            let b = (i + rad + 1).min(n);
+            let sum: f64 = f.rms[a..b].iter().sum();
+            smooth[i] = sum / (b - a) as f64;
+        }
+        let start = segs.first().map(|s| s.0).unwrap_or(0.0);
+        let end = segs.last().map(|s| s.1).unwrap_or(f.duration_ms);
+        let span = (end - start).max(1.0);
+        let step = span / seq.len() as f64;
+        let half_win = (step * p.seg_half_win_frac)
+            .min(p.seg_half_win_cap_ms)
+            .max(1.0);
+        for k in 1..seq.len() {
+            let b = segs[k].0;
+            let fi = ((b / f.frame_ms).floor() as usize).min(n - 1);
+            let energy = (smooth[fi] / f.peak_rms).clamp(0.0, 1.0);
+            let center = start + k as f64 * step;
+            let dist = ((b - center) / half_win).clamp(-1.0, 1.0);
+            cost += 3.0 * energy + 0.6 * dist * dist;
+        }
+    }
+    cost
+}
+
+fn classify_generated_alias(alias: &str, suffix: &str) -> Option<PriorCat> {
+    if let Some(c) = otogen_learn::classify_alias(alias) {
+        return Some(c);
+    }
+    if !suffix.is_empty() {
+        if let Some(stripped) = alias.strip_suffix(suffix) {
+            if let Some(c) = otogen_learn::classify_alias(stripped) {
+                return Some(c);
+            }
+        }
+    }
+    // Automatic uniqueness suffix (`か_2`, `ka_3`, ...).
+    if let Some((head, tail)) = alias.rsplit_once('_') {
+        if !head.is_empty() && !tail.is_empty() && tail.chars().all(|ch| ch.is_ascii_digit()) {
+            if let Some(c) = otogen_learn::classify_alias(head) {
+                return Some(c);
+            }
+        }
+    }
+    None
+}
+
+/// Cost of one entry's normalized timing relative to learned corpus priors.
+/// When no usable prior exists for the alias category, fixed audio-only
+/// heuristic targets are used instead (so refinement still works offline).
+fn prior_conformity_cost(
+    cat: PriorCat,
+    pre: f64,
+    con: f64,
+    ov: f64,
+    priors: &CorpusPriors,
+) -> f64 {
+    let margin = (con - pre).max(0.0);
+    let ratio = if pre > 0.0 { ov / pre } else { 0.0 };
+    if let Some(pr) = priors.get(cat) {
+        let dev = |x: f64, stat: otogen_learn::Stat, floor: f64| -> f64 {
+            if !stat.is_valid() {
+                return 0.0;
+            }
+            let spread = ((stat.p75 - stat.p25) * 0.5).max(floor);
+            ((x - stat.median).abs() / spread).min(4.0)
+        };
+        dev(margin, pr.margin, 12.0)
+            + 0.9 * dev(ratio, pr.ratio, 0.12)
+            + 0.25 * dev(pre, pr.pre, 15.0)
+    } else {
+        let (tm, tr, sm, sr) = match cat {
+            PriorCat::CvMora => (95.0, 0.80, 30.0, 0.18),
+            PriorCat::CvVowel => (20.0, 0.50, 12.0, 0.15),
+            PriorCat::Vcv => (90.0, 0.85, 30.0, 0.18),
+            PriorCat::Cvc => (30.0, 0.90, 15.0, 0.12),
+            PriorCat::Onset => (12.0, 0.80, 8.0, 0.15),
+            PriorCat::Trailing => (80.0, 0.90, 25.0, 0.12),
+        };
+        ((margin - tm).abs() / sm).min(4.0) + 0.9 * (((ratio - tr).abs() / sr).min(4.0))
+    }
+}
+
+/// Deterministic quality cost for a rendered pass (lower is better). Entries
+/// that share the same WAV, timing, role and alias category are scored once so
+/// a recording with more emitted alias spellings does not get extra weight.
+fn score_specs(rc: &RenderCtx, specs: &[EntrySpec], priors: &CorpusPriors) -> f64 {
+    let mut seen: HashSet<(usize, Timing, u8, u8)> = HashSet::new();
+    let mut total = 0.0f64;
+    let debug = std::env::var_os("MORESAMPLER_SCORE_DEBUG").is_some();
+    let (mut d_hard, mut d_align, mut d_tail, mut d_prior, mut d_count) =
+        (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0usize);
+    for s in specs {
+        let cat = classify_generated_alias(&s.alias, &rc.opts.suffix);
+        let cat_code = cat.map(|c| c as u8).unwrap_or(9);
+        if !seen.insert((s.wav_index, s.timing, s.role as u8, cat_code)) {
+            continue;
+        }
+        let Some(f) = rc.features[s.wav_index].as_ref() else {
+            continue;
+        };
+        if f.silent {
+            continue;
+        }
+        let t = s.timing;
+        let dur = f.duration_ms.max(1.0);
+        let off = t.offset as f64;
+        let con = t.consonant as f64;
+        let cut = t.cutoff as f64;
+        let pre = t.preutterance as f64;
+        let ov = t.overlap as f64;
+        let mut e = 0.0f64;
+
+        // Hard oto.ini validity constraints.
+        let mut eh = 0.0f64;
+        if off > dur + 0.5 {
+            eh += 50.0 + 2.0 * (off - dur);
+        }
+        if pre < 1.0 {
+            eh += 8.0;
+        }
+        if con + 0.5 < pre {
+            eh += 5.0 * (pre - con);
+        }
+        if ov > pre + 0.5 {
+            eh += 5.0 * (ov - pre);
+        }
+        if off + con > dur + 1.0 {
+            eh += 2.0 * (off + con - dur);
+        }
+        if off + cut > dur + 1.0 {
+            eh += 2.0 * (off + cut - dur);
+        }
+        e += eh;
+
+        // Audio alignment of the timing anchor against the detected vowel
+        // onset (or local onset for sequence recordings).
+        let anchor = scoring_anchor(f);
+        let mut ea = 0.0f64;
+        match s.role {
+            TimingRole::Base => {
+                if let Some(a) = anchor {
+                    let err = ((off + pre) - a).abs();
+                    ea += 0.32 * (err - 5.0).max(0.0).min(260.0);
+                }
+            }
+            TimingRole::Vowel => {
+                if let Some(a) = anchor {
+                    let err = ((off + 5.0) - a).abs();
+                    ea += 0.32 * (err - 5.0).max(0.0).min(260.0);
+                }
+            }
+            TimingRole::Onset => {
+                if let Some(a) = anchor {
+                    let err = ((off + con) - (a + 8.0)).abs();
+                    ea += 0.28 * (err - 5.0).max(0.0).min(260.0);
+                }
+            }
+            TimingRole::SeqMora => {
+                if let Some(v) = local_voiced_onset_ms(f, off, (off + pre + 80.0).min(dur)) {
+                    let err = ((off + pre) - v).abs();
+                    ea += 0.30 * (err - 5.0).max(0.0).min(260.0);
+                }
+            }
+            TimingRole::SeqOnset => {
+                if let Some(v) = local_voiced_onset_ms(f, off, (off + con + 80.0).min(dur)) {
+                    let err = ((off + con) - (v + 8.0)).abs();
+                    ea += 0.25 * (err - 5.0).max(0.0).min(260.0);
+                }
+            }
+            _ => {}
+        }
+        e += ea;
+
+        // Keep the trimmed tail close to the active end: never cut into active
+        // audio and do not leave long stretches of trailing silence.
+        let mut et = 0.0f64;
+        let is_seq_role = matches!(
+            s.role,
+            TimingRole::SeqMora
+                | TimingRole::SeqVcv
+                | TimingRole::SeqOnset
+                | TimingRole::SeqTransition
+                | TimingRole::SeqTrailing
+        );
+        if !is_seq_role {
+            let playable_end = dur - cut;
+            let active_end = f.active_end_ms.min(dur);
+            if playable_end < active_end - 6.0 {
+                et += 0.45 * (active_end - playable_end);
+            }
+            let trailing = (dur - active_end).max(0.0);
+            if trailing > 40.0 {
+                let ideal_end = active_end + 15.0;
+                et += 0.05 * (playable_end - ideal_end).max(0.0);
+                et += 0.10 * (ideal_end - playable_end).max(0.0);
+            }
+        }
+        e += et;
+
+        let mut ep = 0.0f64;
+        if let Some(cat) = cat {
+            ep = prior_conformity_cost(cat, pre, con, ov, priors);
+        }
+        e += ep;
+        total += e;
+        d_hard += eh;
+        d_align += ea;
+        d_tail += et;
+        d_prior += ep;
+        d_count += 1;
+    }
+    if debug {
+        eprintln!(
+            "score_specs breakdown: n={} hard={:.1} align={:.1} tail={:.1} prior={:.1} total={:.1}",
+            d_count, d_hard, d_align, d_tail, d_prior, total
+        );
+    }
+    total
+}
+
+fn generate_as(opts: &Options, kind: OtoType) -> Result<Summary, String> {
+    let root = &opts.dir;
+    if !root.is_dir() {
+        return Err(format!("voicebank directory not found: {}", root.display()));
+    }
+    let _ = opts.rename;
+    let mut skipped: Vec<String> = Vec::new();
+    let wavs = scan_wavs(root, &mut skipped);
+    if wavs.is_empty() {
+        return Err(format!(
+            "no .wav files found in {} (unrelated files were ignored)",
+            root.display()
+        ));
+    }
+    let (candidates, index_entries) = build_candidates(root, &wavs, &mut skipped);
+    if candidates.is_empty() {
+        return Err(format!(
+            "no usable .wav entries found in {}",
+            root.display()
+        ));
+    }
+
+    let mut needed = vec![false; wavs.len()];
+    for c in &candidates {
+        needed[c.wav_index] = true;
+    }
+    let mut features: Vec<Option<AudioFeatures>> = vec![None; wavs.len()];
+    let mut failed = vec![false; wavs.len()];
+    for (i, w) in wavs.iter().enumerate() {
+        if !needed[i] {
+            continue;
+        }
+        match analyze_features(&w.path, opts.effort.passes() == 1) {
+            Ok(f) => features[i] = Some(f),
+            Err(e) => {
+                failed[i] = true;
+                skipped.push(format!("{}: {}", w.filename, e));
+            }
+        }
+    }
+
+    let contexts: Vec<CandCtx> = candidates
+        .iter()
+        .map(|c| {
+            // `n a` is both a valid CVVC phoneme alias for な and a 2-token
+            // VCV alias (ん→あ); parse both and let the render type decide.
+            // `-`, `_` and `/` separate consecutive moras in continuous
+            // recordings (`ka-ki-ku-ke-ko-ka-N-ka`, `a_a_i_a_u`, `ka/ki/ku`).
+            // Pure kana strings also self-split (`かきくけこ`, `_かきくけこ`)
+            // by longest valid mora. Leading separators before a single mora
+            // (`-ka`, `_shi`, `_か`) are still dedicated VCV initial-transition
+            // entries, and space-separated `a ka` aliases stay dedicated VCV
+            // aliases too.
+            let seq = parse_mora_sequence(&c.alias_raw);
+            let vcv = if seq.is_none() {
+                parse_vcv_alias(&c.alias_raw)
+            } else {
+                None
+            };
+            let mora = if seq.is_none() {
+                parse_mora(&c.alias_raw)
+            } else {
+                None
+            };
+            CandCtx {
+                wav_index: c.wav_index,
+                alias_raw: c.alias_raw.clone(),
+                mora,
+                vcv,
+                seq,
+                from_index: c.from_index,
+            }
+        })
+        .collect();
+
+    let has_sequence = contexts.iter().any(|c| c.seq.is_some());
+    let detected_script = detect_bank_script(root, &candidates);
+    let naming = resolve_naming(opts, detected_script);
+    // Kunrei-shiki support: explicit `--format kunrei`, or any generated
+    // romaji on a bank whose existing aliases already use Kunrei spellings
+    // (si, ti, tu, sya, tya, ...).
+    let kunrei_bank = detect_kunrei_bank(root, &candidates);
+    let roma_script = if naming == Naming::Kunrei || kunrei_bank {
+        Script::Kunrei
+    } else {
+        Script::Romaji
+    };
+    let base_scripts = naming_base_scripts(naming, roma_script);
+    let vcv_style_num = resolve_vcv_style(opts, naming);
+    let cvvc_style_num = resolve_cvvc_style(opts, naming);
+    let vcv_style = style_vcv_flags(vcv_style_num);
+    let cvvc_style = style_cvvc_flags(cvvc_style_num);
+    // Classic Japanese CVVC banks (hiragana CV + romaji/phoneme boundaries)
+    // do not repeat the phoneme CV alias (`k a`) when kana exists. Pure
+    // Hiragana/Katakana naming keeps this classic layout for sequence banks
+    // unless a CVVC style was set explicitly.
+    let effective_exclude = opts.exclude
+        || (has_sequence
+            && matches!(naming, Naming::Hiragana | Naming::Katakana)
+            && opts.cvvc_alias.is_none());
+    let (want_vcv, want_cvvc) = kind_flags(kind);
+
+    let mut is_seq_wav = vec![false; wavs.len()];
+    for ctx in &contexts {
+        if ctx.seq.is_some() {
+            is_seq_wav[ctx.wav_index] = true;
+        }
+    }
+    let rc = RenderCtx {
+        opts,
+        kind,
+        base_scripts,
+        roma_script,
+        vcv_style,
+        cvvc_style,
+        effective_exclude,
+        want_vcv,
+        want_cvvc,
+        contexts: &contexts,
+        features: &features,
+        failed: &failed,
+        is_seq_wav: &is_seq_wav,
+    };
+
+    // Read-only corpus learning is only performed for default/high effort.
+    // Low effort never scans the Singers folder or any other voicebank.
+    let priors = if opts.effort.uses_learning() && opts.use_corpus {
+        otogen_learn::load_priors(root, opts.corpus_dir.as_deref())
+    } else {
+        CorpusPriors::default()
+    };
+    let pass_params = build_pass_params(opts.effort, &priors);
+
+    let mut selected_specs: Option<Vec<EntrySpec>> = None;
+    let mut selected_pass = 1usize;
+    let mut best_score = f64::INFINITY;
+    let mut base_quality: Option<f64> = None;
+    for (idx, (p, _name)) in pass_params.iter().enumerate() {
+        let specs = render_specs(&rc, p);
+        if opts.effort == Effort::Low {
+            selected_specs = Some(specs);
+            selected_pass = 1;
+            break;
+        }
+        if specs.is_empty() {
+            if selected_specs.is_none() {
+                selected_specs = Some(specs);
+                selected_pass = idx + 1;
+            }
+            continue;
+        }
+        let score = segmentation_cost(&rc, p) + score_specs(&rc, &specs, &priors);
+        if idx == 0 {
+            base_quality = Some(score);
+        }
+        // Strictly lower wins; ties keep the earlier (simpler) pass so high
+        // effort never degrades or changes default's choice on equal scores.
+        if selected_specs.is_none() || score < best_score - 1e-9 {
+            best_score = score;
+            selected_specs = Some(specs);
+            selected_pass = idx + 1;
+        }
+    }
+    let specs = match selected_specs {
+        Some(s) if !s.is_empty() => s,
+        _ => {
+            return Err(format!(
+                "no readable .wav files found in {} ({} skipped)",
+                root.display(),
+                skipped.len()
+            ));
+        }
+    };
+    let quality = if opts.effort == Effort::Low {
+        None
+    } else {
+        Some(best_score)
+    };
+    let learning = if !opts.effort.uses_learning() {
+        "classic base timing (low effort; corpus learning off)".to_string()
+    } else if !opts.use_corpus {
+        "disabled (--no-corpus); audio-only refinement".to_string()
+    } else if priors.has_any() {
+        format!(
+            "read-only OpenUtau Singers corpus: {} banks, {} entries",
+            priors.bank_count(),
+            priors.entry_count()
+        )
+    } else {
+        "no usable oto.ini corpus found; audio-only refinement".to_string()
+    };
+    let corpus_banks = priors.bank_count();
+    let corpus_entries = priors.entry_count();
+    let corpus_used = opts.effort.uses_learning() && priors.has_any();
+
+    let generated: Vec<String> = specs
+        .iter()
+        .map(|s| {
+            format!(
+                "{}={},{},{},{},{},{}",
+                wavs[s.wav_index].filename,
+                s.alias,
+                s.timing.offset,
+                s.timing.consonant,
+                s.timing.cutoff,
+                s.timing.preutterance,
+                s.timing.overlap
+            )
+        })
+        .collect();
+    let generated_files: HashSet<String> = specs
+        .iter()
+        .map(|s| wavs[s.wav_index].key.clone())
+        .collect();
+    let entries = specs.len();
+
+    let oto_path = root.join("oto.ini");
+    let old_bytes = fs::read(&oto_path).ok();
+    let old_lines = old_bytes
+        .as_deref()
+        .map(oto_lines_from_bytes)
+        .unwrap_or_default();
+    let mut lines: Vec<String> = Vec::new();
+    if opts.update {
+        for l in &old_lines {
+            if let Some(fname) = line_filename(l) {
+                let k = key_for(Path::new(&fname.replace('\\', "/")));
+                if generated_files.contains(&k) {
+                    continue;
+                }
+            }
+            lines.push(l.clone());
+        }
+    }
+    lines.extend(generated);
+    let mut content = lines.join("\n");
+    content.push('\n');
+
+    // Resolve the output encoding only after the content is known so an
+    // explicit Shift_JIS choice can fail cleanly if some line is not
+    // representable in CP932 (auto mode falls back to UTF-8 instead).
+    let (wanted_encoding, encoding_source) =
+        resolve_output_encoding(root, &wavs, old_bytes.as_deref(), opts.encoding);
+    let (encoded, final_encoding, final_source) = if wanted_encoding == TextEncoding::ShiftJis {
+        match crate::cp932::encode(&content) {
+            Ok(bytes) => (bytes, TextEncoding::ShiftJis, encoding_source),
+            Err(ch) if opts.encoding == EncodingMode::ShiftJis => {
+                return Err(format!(
+                    "cannot encode {} as Shift_JIS: character '{}' (U+{:04X}) is not representable in CP932; use --encoding utf-8 or --encoding auto",
+                    oto_path.display(),
+                    ch,
+                    ch as u32
+                ));
+            }
+            Err(ch) => {
+                let reason = format!(
+                    "{}; fell back to UTF-8 (U+{:04X} is not representable in Shift_JIS)",
+                    encoding_source, ch as u32
+                );
+                (content.into_bytes(), TextEncoding::Utf8, reason)
+            }
+        }
+    } else {
+        (content.into_bytes(), TextEncoding::Utf8, encoding_source)
+    };
+    // Back up the original file only after the new content is guaranteed to
+    // be encodable, so a failed explicit Shift_JIS run leaves every file
+    // untouched (including any previous `oto.ini.bak`).
+    let backup = if oto_path.exists() {
+        let bak = root.join("oto.ini.bak");
+        fs::copy(&oto_path, &bak)
+            .map_err(|e| format!("cannot back up oto.ini to {}: {}", bak.display(), e))?;
+        Some(bak)
+    } else {
+        None
+    };
+    fs::write(&oto_path, &encoded)
+        .map_err(|e| format!("cannot write {}: {}", oto_path.display(), e))?;
+
+    Ok(Summary {
+        oto_path,
+        backup,
+        oto_type: kind,
+        naming: naming_label(naming, roma_script),
+        wav_found: wavs.len(),
+        entries,
+        skipped,
+        index_entries,
+        effort: opts.effort,
+        encoding: final_encoding.label(),
+        encoding_source: final_source,
+        passes: opts.effort.passes(),
+        selected_pass,
+        quality,
+        base_quality,
+        corpus_banks,
+        corpus_entries,
+        corpus_used,
+        learning,
+    })
+}
+
+fn prompt_oto_type(detected: OtoType, reason: &str) -> Result<OtoType, String> {
+    println!();
+    println!("=== moresampler-rs otogen: automatic oto.ini generation ===");
+    println!("Auto-detected bank type: {} ({})", detected.label(), reason);
+    println!("Choose the oto.ini type to render:");
+    println!("  1) CV    - one alias per sample / per mora (e.g. ka, a)");
+    println!("  2) VCV   - CV aliases + VCV aliases (e.g. - ka, a ka, i ka, ...)");
+    println!("  3) CVVC  - CVVC aliases (e.g. ka, k a, a, - k, a -, ...)");
+    let default_num = match detected {
+        OtoType::Cv => "1",
+        OtoType::Vcv => "2",
+        OtoType::Cvvc | OtoType::VcvCvvc => "3",
+    };
+    loop {
+        print!(
+            "Select 1/2/3 [{} = {}]: ",
+            default_num,
+            detected.label()
+        );
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        let n = std::io::stdin()
+            .read_line(&mut line)
+            .map_err(|e| format!("cannot read choice: {}", e))?;
+        if n == 0 {
+            println!();
+            return Err(
+                "no choice entered; oto.ini was not changed (run again and select 1, 2 or 3, or pass --type cv|vcv|cvvc or --yes)"
+                    .to_string(),
+            );
+        }
+        match line.trim().to_ascii_lowercase().as_str() {
+            "" => return Ok(detected),
+            "1" | "cv" => return Ok(OtoType::Cv),
+            "2" | "vcv" => return Ok(OtoType::Vcv),
+            "3" | "cvvc" => return Ok(OtoType::Cvvc),
+            "q" | "quit" | "exit" => return Err("cancelled by user".to_string()),
+            other => println!(
+                "Invalid choice '{}'. Please enter 1 (CV), 2 (VCV) or 3 (CVVC).",
+                other
+            ),
+        }
+    }
+}
+
+fn resolve_kind(opts: &Options) -> Result<OtoType, String> {
+    if let Some(k) = opts.explicit_kind() {
+        return Ok(k);
+    }
+    if opts.yes {
+        return Ok(OtoType::Cv);
+    }
+    let (detected, reason) = detect_bank_type(opts);
+    prompt_oto_type(detected, &reason)
+}
+
+fn naming_label(naming: Naming, roma_script: Script) -> &'static str {
+    match naming {
+        Naming::Romaji => {
+            if roma_script == Script::Kunrei {
+                "Romaji (Kunrei)"
+            } else {
+                "Romaji"
+            }
+        }
+        Naming::RomajiHiragana => {
+            if roma_script == Script::Kunrei {
+                "Romaji (Kunrei) + Hiragana"
+            } else {
+                "Romaji + Hiragana"
+            }
+        }
+        Naming::RomajiHiraganaKatakana => {
+            if roma_script == Script::Kunrei {
+                "Romaji (Kunrei) + Hiragana + Katakana"
+            } else {
+                "Romaji + Hiragana + Katakana"
+            }
+        }
+        other => other.label(),
+    }
+}
+
+fn prompt_naming(default: Naming) -> Result<Naming, String> {
+    println!();
+    println!("Choose how generated aliases are named:");
+    println!("  1) Romaji        - ka, shi, ... (Kunrei spelling si, ti, tu, ... is kept for Kunrei banks)");
+    println!("  2) Hiragana      - か, し, ...");
+    println!("  3) Katakana      - カ, シ, ...");
+    println!("  4) RMJ+HRNG      - Romaji + Hiragana: both names for every sound (ka, か)");
+    println!("  5) RMJ_HRNG+KTNK - Romaji + Hiragana + Katakana: all three names (ka, か, カ)");
+    let default_num = match default {
+        Naming::Hiragana => "2",
+        Naming::Katakana => "3",
+        Naming::RomajiHiragana => "4",
+        Naming::RomajiHiraganaKatakana => "5",
+        _ => "1",
+    };
+    loop {
+        print!(
+            "Select 1/2/3/4/5 [{} = {}]: ",
+            default_num,
+            default.label()
+        );
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        let n = std::io::stdin()
+            .read_line(&mut line)
+            .map_err(|e| format!("cannot read choice: {}", e))?;
+        if n == 0 {
+            println!();
+            return Err(
+                "no alias naming choice entered; oto.ini was not changed (run again and select 1-5, or pass --format / --naming / --yes)"
+                    .to_string(),
+            );
+        }
+        let choice = line.trim().to_ascii_lowercase();
+        let picked = match choice.as_str() {
+            "" => return Ok(default),
+            "1" | "romaji" | "romanji" => Some(Naming::Romaji),
+            "2" | "hiragana" | "hiranaga" => Some(Naming::Hiragana),
+            "3" | "katakana" | "katanaka" => Some(Naming::Katakana),
+            "4" | "rmj+hrng" | "rmj_hrng" | "romaji+hiragana" | "romaji_hiragana" => {
+                Some(Naming::RomajiHiragana)
+            }
+            "5" | "rmj_hrng+ktnk" | "rmj+hrng+ktnk" | "romaji+hiragana+katakana"
+            | "romaji_hiragana_katakana" | "all" => Some(Naming::RomajiHiraganaKatakana),
+            "kunrei" | "koon" => Some(Naming::Kunrei),
+            "q" | "quit" | "exit" => return Err("cancelled by user".to_string()),
+            other => {
+                println!(
+                    "Invalid choice '{}'. Please enter 1 (Romaji), 2 (Hiragana), 3 (Katakana), 4 (Romaji + Hiragana) or 5 (Romaji + Hiragana + Katakana).",
+                    other
+                );
+                None
+            }
+        };
+        if let Some(p) = picked {
+            return Ok(p);
+        }
+    }
+}
+
+/// Interactive alias-naming choice. Only asked when the user did not pick a
+/// format/naming on the command line and `--yes` was not given.
+fn resolve_naming_prompt(opts: &mut Options) -> Result<(), String> {
+    if opts.yes || Naming::from_format(&opts.format).is_some() {
+        return Ok(());
+    }
+    let default = detect_bank_naming(opts);
+    let choice = prompt_naming(default)?;
+    opts.format = choice.canonical_format().to_string();
+    Ok(())
+}
+
+fn prompt_encoding(auto: TextEncoding, auto_reason: &str) -> Result<EncodingMode, String> {
+    println!();
+    println!("Choose the oto.ini output encoding:");
+    println!("  1) UTF-8      - universal, recommended for OpenUtau and most banks");
+    println!("  2) Shift_JIS  - classic UTAU / CP932");
+    println!(
+        "  3) Auto       - follow existing oto.ini, character.yaml or filenames (now: {} - {})",
+        auto.label(),
+        auto_reason
+    );
+    loop {
+        print!("Select 1/2/3 [3 = Auto]: ");
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        let n = std::io::stdin()
+            .read_line(&mut line)
+            .map_err(|e| format!("cannot read choice: {}", e))?;
+        if n == 0 {
+            println!();
+            return Err(
+                "no output encoding choice entered; oto.ini was not changed (run again and select 1 UTF-8, 2 Shift_JIS or 3 Auto, or pass --encoding utf-8|shift_jis|auto)"
+                    .to_string(),
+            );
+        }
+        match line.trim().to_ascii_lowercase().as_str() {
+            "" | "3" | "auto" => return Ok(EncodingMode::Auto),
+            "1" | "utf-8" | "utf8" | "utf_8" => return Ok(EncodingMode::Utf8),
+            "2" | "shift_jis" | "shift-jis" | "shiftjis" | "sjis" | "cp932" => {
+                return Ok(EncodingMode::ShiftJis)
+            }
+            "q" | "quit" | "exit" => return Err("cancelled by user".to_string()),
+            other => println!(
+                "Invalid choice '{}'. Please enter 1 (UTF-8), 2 (Shift_JIS) or 3 (Auto).",
+                other
+            ),
+        }
+    }
+}
+
+/// Interactive output encoding choice. Only asked when the user did not pass
+/// `--encoding` and `--yes` was not given.
+fn resolve_encoding_prompt(opts: &mut Options) -> Result<(), String> {
+    if opts.yes || opts.explicit_encoding {
+        return Ok(());
+    }
+    let (auto, reason) = preview_auto_encoding(&opts.dir);
+    let choice = prompt_encoding(auto, &reason)?;
+    opts.encoding = choice;
+    opts.explicit_encoding = true;
+    Ok(())
+}
+
+fn prompt_custom_passes() -> Result<usize, String> {
+    loop {
+        print!(
+            "Enter custom render passes ({}-{}) [{} = default]: ",
+            CUSTOM_PASSES_MIN, CUSTOM_PASSES_MAX, DEFAULT_CUSTOM_PASSES
+        );
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        let n = std::io::stdin()
+            .read_line(&mut line)
+            .map_err(|e| format!("cannot read render passes: {}", e))?;
+        if n == 0 {
+            println!();
+            return Err(
+                "no render pass count entered; oto.ini was not changed (run again and enter 1-64, or pass --passes N)"
+                    .to_string(),
+            );
+        }
+        let t = line.trim();
+        if t.is_empty() {
+            return Ok(DEFAULT_CUSTOM_PASSES);
+        }
+        if matches!(t.to_ascii_lowercase().as_str(), "q" | "quit" | "exit") {
+            return Err("cancelled by user".to_string());
+        }
+        match Effort::parse_pass_count(t) {
+            Ok(n) => return Ok(n),
+            Err(e) => println!("{}", e),
+        }
+    }
+}
+
+fn prompt_effort() -> Result<Effort, String> {
+    println!();
+    println!("Choose otogen effort level:");
+    println!("  1) Low      - 1 render pass; classic deterministic timing (no corpus learning)");
+    println!("  2) Default  - 3 render passes; audio refinement + read-only corpus priors");
+    println!("  3) High     - 7 render passes; wider search + alignment polish");
+    println!("  4) Custom   - choose your own number of render passes (1-64)");
+    loop {
+        print!("Select 1/2/3/4 [2 = Default]: ");
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        let n = std::io::stdin()
+            .read_line(&mut line)
+            .map_err(|e| format!("cannot read choice: {}", e))?;
+        if n == 0 {
+            println!();
+            return Err(
+                "no effort choice entered; oto.ini was not changed (run again and select 1 Low, 2 Default, 3 High or 4 Custom, or pass --effort low|default|high|custom)"
+                    .to_string(),
+            );
+        }
+        let choice = line.trim().to_ascii_lowercase();
+        match choice.as_str() {
+            "" | "2" | "default" => return Ok(Effort::Default),
+            "1" | "low" => return Ok(Effort::Low),
+            "3" | "high" => return Ok(Effort::High),
+            "4" | "custom" => {
+                let passes = prompt_custom_passes()?;
+                return Ok(Effort::Custom(passes));
+            }
+            "q" | "quit" | "exit" => return Err("cancelled by user".to_string()),
+            other => println!(
+                "Invalid choice '{}'. Please enter 1 (Low), 2 (Default), 3 (High) or 4 (Custom).",
+                other
+            ),
+        }
+    }
+}
+
+/// Interactive effort choice (and custom pass count). Skipped when effort
+/// was set on the CLI or `--yes` was given; `--effort custom` without a count
+/// asks only for the pass count.
+fn resolve_effort_prompt(opts: &mut Options) -> Result<(), String> {
+    if opts.custom_passes_pending {
+        let passes = if opts.yes {
+            DEFAULT_CUSTOM_PASSES
+        } else {
+            prompt_custom_passes()?
+        };
+        opts.effort = Effort::Custom(passes);
+        opts.custom_passes_pending = false;
+        opts.explicit_effort = true;
+        return Ok(());
+    }
+    if opts.explicit_effort || opts.yes {
+        return Ok(());
+    }
+    opts.effort = prompt_effort()?;
+    opts.explicit_effort = true;
+    Ok(())
+}
+
+fn prompt_failure(e: String, show_gui: bool) -> ExitCode {
+    if e == "cancelled by user" {
+        println!("moresampler-rs otogen: cancelled by user; oto.ini was not changed.");
+        return ExitCode::SUCCESS;
+    }
+    eprintln!("moresampler-rs otogen: {}", e);
+    if show_gui {
+        show_message(&format!("Cannot generate oto.ini:\n\n{}", e), true);
+    }
+    ExitCode::from(1)
+}
+
+fn print_summary(s: &Summary) {
+    println!("moresampler-rs otogen: generated {}", s.oto_path.display());
+    println!(
+        "  type: {} | aliases: {} | encoding: {} ({}) | wav files: {} | entries: {} | index.csv aliases: {} | skipped: {}",
+        s.oto_type.label(),
+        s.naming,
+        s.encoding,
+        s.encoding_source,
+        s.wav_found,
+        s.entries,
+        s.index_entries,
+        s.skipped.len()
+    );
+    println!(
+        "  effort: {} ({} render passes) | selected pass: {}",
+        s.effort.label(),
+        s.passes,
+        s.selected_pass
+    );
+    if let (Some(q), Some(b)) = (s.quality, s.base_quality) {
+        println!(
+            "  quality cost: {:.2} (base pass {:.2}, lower is better)",
+            q, b
+        );
+    }
+    println!("  learning: {}", s.learning);
+    if let Some(b) = &s.backup {
+        println!("  backup: {}", b.display());
+    }
+    for w in s.skipped.iter().take(8) {
+        println!("  skipped: {}", w);
+    }
+    if s.skipped.len() > 8 {
+        println!("  ... and {} more skipped entries", s.skipped.len() - 8);
+    }
+}
+
+fn gui_text(s: &Summary) -> String {
+    let mut t = format!(
+        "oto.ini generated successfully.\n\nType: {}\nAliases: {}\nFile: {}\nWAV files found: {}\nGenerated entries: {}\nSkipped entries: {}",
+        s.oto_type.label(),
+        s.naming,
+        s.oto_path.display(),
+        s.wav_found,
+        s.entries,
+        s.skipped.len()
+    );
+    t.push_str(&format!(
+        "\nEncoding: {} ({})\nEffort: {} ({} render passes)\nLearning: {}",
+        s.encoding,
+        s.encoding_source,
+        s.effort.label(),
+        s.passes,
+        s.learning
+    ));
+    if let Some(b) = &s.backup {
+        t.push_str(&format!("\nBackup: {}", b.display()));
+    }
+    t
+}
+
+/// Entry point used by `main.rs`. `drag_drop` is true for the single-directory
+/// invocation produced when a folder is dropped onto the executable.
+#[cold]
+#[inline(never)]
+pub fn run_cli(args: &[OsString], drag_drop: bool) -> ExitCode {
+    let show_gui = drag_drop && should_show_gui();
+    let parsed = match parse_options(args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("moresampler-rs otogen: {}", e);
+            if show_gui {
+                show_message(&format!("Cannot generate oto.ini:\n\n{}", e), true);
+            }
+            return ExitCode::from(1);
+        }
+    };
+    match parsed {
+        Parsed::Help => {
+            print!("{}", OTOGEN_USAGE);
+            ExitCode::SUCCESS
+        }
+        Parsed::Run(mut opts) => {
+            let kind = match resolve_kind(&opts) {
+                Ok(k) => k,
+                Err(e) => return prompt_failure(e, show_gui),
+            };
+            if let Err(e) = resolve_naming_prompt(&mut opts) {
+                return prompt_failure(e, show_gui);
+            }
+            if let Err(e) = resolve_encoding_prompt(&mut opts) {
+                return prompt_failure(e, show_gui);
+            }
+            if let Err(e) = resolve_effort_prompt(&mut opts) {
+                return prompt_failure(e, show_gui);
+            }
+            println!("moresampler-rs otogen: rendering {} oto.ini...", kind.label());
+            match generate_as(&opts, kind) {
+                Ok(s) => {
+                    print_summary(&s);
+                    if show_gui {
+                        show_message(&gui_text(&s), false);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("moresampler-rs otogen: {}", e);
+                    if show_gui {
+                        show_message(&format!("Cannot generate oto.ini:\n\n{}", e), true);
+                    }
+                    ExitCode::from(1)
+                }
+            }
+        }
+    }
+}
+
+fn should_show_gui() -> bool {
+    if std::env::var_os("MORESAMPLER_NO_GUI").is_some() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        win::is_explorer_launch()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn show_message(text: &str, is_error: bool) {
+    #[cfg(windows)]
+    win::message_box(text, is_error);
+    #[cfg(not(windows))]
+    {
+        let _ = (text, is_error);
+    }
+}
+
+#[cfg(windows)]
+mod win {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetConsoleWindow() -> *mut c_void;
+        fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+        fn GetStdHandle(std_handle: u32) -> *mut c_void;
+        fn GetFileType(h: *mut c_void) -> u32;
+        fn MultiByteToWideChar(
+            code_page: u32,
+            flags: u32,
+            multibyte: *const u8,
+            cb_multibyte: i32,
+            wide: *mut u16,
+            cch_wide: i32,
+        ) -> i32;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn MessageBoxW(hwnd: *mut c_void, text: *const u16, caption: *const u16, utype: u32) -> i32;
+    }
+
+    pub fn acp_to_string(bytes: &[u8]) -> Option<String> {
+        if bytes.is_empty() {
+            return Some(String::new());
+        }
+        unsafe {
+            let n = MultiByteToWideChar(
+                0,
+                0,
+                bytes.as_ptr(),
+                bytes.len() as i32,
+                std::ptr::null_mut(),
+                0,
+            );
+            if n <= 0 {
+                return None;
+            }
+            let mut w = vec![0u16; n as usize];
+            let got = MultiByteToWideChar(
+                0,
+                0,
+                bytes.as_ptr(),
+                bytes.len() as i32,
+                w.as_mut_ptr(),
+                n,
+            );
+            if got <= 0 {
+                return None;
+            }
+            w.truncate(got as usize);
+            Some(String::from_utf16_lossy(&w))
+        }
+    }
+
+    pub fn is_explorer_launch() -> bool {
+        unsafe {
+            let hwnd = GetConsoleWindow();
+            if hwnd.is_null() {
+                return false;
+            }
+            let mut pids = [0u32; 4];
+            let n = GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32);
+            if n == 0 || n > 1 {
+                return false;
+            }
+            let out = GetStdHandle((-11i32) as u32);
+            GetFileType(out) == 2 // FILE_TYPE_CHAR: console attached to this process only
+        }
+    }
+
+    pub fn message_box(text: &str, is_error: bool) {
+        let text_w: Vec<u16> = std::ffi::OsStr::new(text)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let cap_w: Vec<u16> = std::ffi::OsStr::new("moresampler-rs otogen")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let flags = 0x0000_0000u32
+            | if is_error { 0x10 } else { 0x40 }
+            | 0x0001_0000; // MB_SETFOREGROUND
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                text_w.as_ptr(),
+                cap_w.as_ptr(),
+                flags,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn osv(args: &[&str]) -> Vec<OsString> {
+        args.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn csv_fields_handle_quotes_and_commas() {
+        let f = parse_csv_fields("\"a,b.wav\",alias one,alias2");
+        assert_eq!(f, vec!["a,b.wav", "alias one", "alias2"]);
+        let f = parse_csv_fields("ka.wav,ka");
+        assert_eq!(f, vec!["ka.wav", "ka"]);
+    }
+
+    #[test]
+    fn options_parse_types_and_styles() {
+        let tmp = std::env::temp_dir().join("moresampler_rs_otogen_opt_test");
+        let _ = fs::create_dir_all(&tmp);
+        let p = parse_options(&osv(&[
+            tmp.to_str().unwrap(),
+            "--format=romaji",
+            "--yes",
+            "--vcv",
+            "2",
+            "--suffix",
+            "_v2",
+            "--update",
+        ]))
+        .unwrap();
+        match p {
+            Parsed::Run(o) => {
+                assert_eq!(o.format, "romaji");
+                assert_eq!(o.vcv_flag, Some(true));
+                assert_eq!(o.vcv_alias, Some(2));
+                assert_eq!(o.suffix, "_v2");
+                assert!(o.update);
+                assert!(o.yes);
+                assert_eq!(o.explicit_kind(), Some(OtoType::Vcv));
+            }
+            _ => panic!("expected Run"),
+        }
+        let p = parse_options(&osv(&[tmp.to_str().unwrap(), "--type", "cvvc"])).unwrap();
+        match p {
+            Parsed::Run(o) => {
+                assert_eq!(o.explicit_kind(), Some(OtoType::Cvvc));
+                assert!(!o.yes);
+            }
+            _ => panic!("expected Run"),
+        }
+        let p = parse_options(&osv(&[
+            tmp.to_str().unwrap(),
+            "--cvvc=3",
+            "--no-vcv",
+            "--exclude",
+        ]))
+        .unwrap();
+        match p {
+            Parsed::Run(o) => {
+                assert_eq!(o.cvvc_alias, Some(3));
+                assert_eq!(o.explicit_kind(), Some(OtoType::Cvvc));
+                assert!(o.exclude);
+            }
+            _ => panic!("expected Run"),
+        }
+        let e = parse_options(&osv(&[tmp.to_str().unwrap(), "--type", "bad"]));
+        assert!(e.is_err());
+        let e = parse_options(&osv(&[tmp.to_str().unwrap(), "--bogus"]));
+        assert!(e.is_err());
+        let h = parse_options(&osv(&[tmp.to_str().unwrap(), "--help"])).unwrap();
+        assert!(matches!(h, Parsed::Help));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn alias_normalization_and_suffix() {
+        assert_eq!(format_alias_value("ka", "_v2"), "ka_v2");
+        assert_eq!(format_alias_value("ka_v2", "_v2"), "ka_v2");
+        assert_eq!(normalize_alias(" a,b=c \n", "x"), "a b c");
+        assert_eq!(normalize_alias("   ", "fallback"), "fallback");
+    }
+
+    #[test]
+    fn style_flags_match_table() {
+        // Legacy VCV 1..7 keep their exact meaning (hira, kata, roma, phon).
+        assert_eq!(style_vcv_flags(1), StyleFlags::new(true, false, false, false));
+        assert_eq!(style_vcv_flags(2), StyleFlags::new(false, false, true, false));
+        assert_eq!(style_vcv_flags(3), StyleFlags::new(false, false, false, true));
+        assert_eq!(style_vcv_flags(4), StyleFlags::new(false, false, true, true));
+        assert_eq!(style_vcv_flags(5), StyleFlags::new(true, false, true, false));
+        assert_eq!(style_vcv_flags(6), StyleFlags::new(true, false, false, true));
+        assert_eq!(style_vcv_flags(7), StyleFlags::new(true, false, true, true));
+        // New Katakana / combined styles.
+        assert_eq!(style_vcv_flags(8), StyleFlags::new(false, true, false, false));
+        assert_eq!(style_vcv_flags(9), StyleFlags::new(false, true, false, true));
+        assert_eq!(style_vcv_flags(10), StyleFlags::new(true, true, false, false));
+        assert_eq!(style_vcv_flags(11), StyleFlags::new(true, true, false, true));
+        assert_eq!(style_vcv_flags(12), StyleFlags::new(true, true, true, false));
+        assert_eq!(style_vcv_flags(13), StyleFlags::new(true, true, true, true));
+        assert_eq!(style_vcv_flags(14), StyleFlags::new(false, true, true, false));
+        assert_eq!(style_vcv_flags(15), StyleFlags::new(false, true, true, true));
+        // Legacy CVVC 1..4 keep their exact meaning; 5..8 add Katakana.
+        assert_eq!(style_cvvc_flags(1), StyleFlags::new(false, false, false, true));
+        assert_eq!(style_cvvc_flags(2), StyleFlags::new(false, false, true, true));
+        assert_eq!(style_cvvc_flags(3), StyleFlags::new(true, false, false, true));
+        assert_eq!(style_cvvc_flags(4), StyleFlags::new(true, false, true, true));
+        assert_eq!(style_cvvc_flags(5), StyleFlags::new(false, true, false, true));
+        assert_eq!(style_cvvc_flags(6), StyleFlags::new(true, true, false, true));
+        assert_eq!(style_cvvc_flags(7), StyleFlags::new(true, true, true, true));
+        assert_eq!(style_cvvc_flags(8), StyleFlags::new(false, true, true, true));
+    }
+
+    fn synthetic_tone(seconds: f32, freq: f32, silence_seconds: f32) -> Vec<f32> {
+        let fs = 44100u32;
+        let n = (fs as f32 * seconds) as usize;
+        let mut samples: Vec<f32> = (0..n)
+            .map(|i| {
+                let t = i as f32 / fs as f32;
+                let env = (std::f32::consts::PI * (t / seconds)).sin().max(0.0);
+                0.3 * env * (2.0 * std::f32::consts::PI * freq * t).sin()
+            })
+            .collect();
+        let silence_n = (fs as f32 * silence_seconds) as usize;
+        samples.extend(std::iter::repeat_n(0.0f32, silence_n));
+        samples
+    }
+
+    #[test]
+    fn timing_on_synthetic_tone_has_valid_values() {
+        let tmp = std::env::temp_dir().join("moresampler_rs_otogen_tone_test.wav");
+        let samples = synthetic_tone(0.5, 220.0, 0.0);
+        crate::audio::write_wav(&tmp, &samples, 44100, 16).unwrap();
+        let f = analyze_features(&tmp, false).unwrap();
+        let p = RenderParams::base();
+        let t = base_timing(&f, false, &p, &p.cv_tune);
+        assert!(t.preutterance > 0 && t.overlap > 0 && t.consonant >= t.preutterance);
+        assert!(t.cutoff < 50);
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn cutoff_trims_trailing_silence_from_end() {
+        let tmp = std::env::temp_dir().join("moresampler_rs_otogen_tail_test.wav");
+        let samples = synthetic_tone(0.3, 220.0, 0.3);
+        crate::audio::write_wav(&tmp, &samples, 44100, 16).unwrap();
+        let f = analyze_features(&tmp, false).unwrap();
+        let p = RenderParams::base();
+        let t = base_timing(&f, true, &p, &p.cv_tune);
+        assert!(
+            t.cutoff >= 200 && t.cutoff <= 310,
+            "cutoff should be distance from end (~285 ms), got {}",
+            t.cutoff
+        );
+        let total_ms = (samples.len() as f64 / 44100.0 * 1000.0) as u32;
+        assert!(t.offset + t.cutoff < total_ms);
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn generate_vcv_and_cvvc_aliases_from_synthetic_bank() {
+        let root = std::env::temp_dir().join("moresampler_rs_otogen_gen_test");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let samples = synthetic_tone(0.3, 220.0, 0.05);
+        crate::audio::write_wav(&root.join("ka.wav"), &samples, 44100, 16).unwrap();
+        crate::audio::write_wav(&root.join("a.wav"), &samples, 44100, 16).unwrap();
+        let base = Options::new_test(root.clone());
+
+        let s = generate_as(&base, OtoType::Vcv).unwrap();
+        assert_eq!(s.oto_type, OtoType::Vcv);
+        let text = fs::read_to_string(&s.oto_path).unwrap();
+        for expected in [
+            "ka.wav=ka,",
+            "ka.wav=- ka,",
+            "ka.wav=a ka,",
+            "ka.wav=n ka,",
+            "a.wav=- a,",
+            "a.wav=i a,",
+            "a.wav=n a,",
+        ] {
+            assert!(text.contains(expected), "missing '{}' in:\n{}", expected, text);
+        }
+        let s = generate_as(&base, OtoType::Cvvc).unwrap();
+        let text = fs::read_to_string(&s.oto_path).unwrap();
+        for expected in ["ka.wav=ka,", "ka.wav=k a,", "ka.wav=- k,", "a.wav=a,", "a.wav=a -,"] {
+            assert!(text.contains(expected), "missing '{}' in:\n{}", expected, text);
+        }
+        // A CV recording should not own the standalone vowel alias when a
+        // vowel-only recording exists.
+        assert!(text.contains("a.wav=a,") && !text.contains("ka.wav=a,"));
+
+        let mut hira = base.clone();
+        hira.format = "hiragana".to_string();
+        let s = generate_as(&hira, OtoType::Vcv).unwrap();
+        let text = fs::read_to_string(&s.oto_path).unwrap();
+        assert!(text.contains("ka.wav=か,"), "{}", text);
+        assert!(text.contains("ka.wav=- か,"), "{}", text);
+        assert!(text.contains("ka.wav=あ か,"), "{}", text);
+        assert!(text.contains("ka.wav=ん か,"), "{}", text);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn oto_aliases_for(text: &str, filename: &str) -> Vec<String> {
+        let prefix = format!("{}=", filename);
+        text.lines()
+            .filter_map(|line| line.strip_prefix(&prefix))
+            .filter_map(|rest| rest.split(',').next())
+            .map(|s| s.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn dedicated_vcv_recordings_render_in_selected_style() {
+        let root = std::env::temp_dir().join("moresampler_rs_otogen_dedicated_vcv_test");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let samples = synthetic_tone(0.3, 220.0, 0.05);
+        // Leading separators (`_shi`, `-ka`) and space-separated `a ka` are
+        // dedicated VCV entries; `a_ka`/`n_ka`/`a-ka` are handled as 2-mora
+        // separator sequences (tested below).
+        for name in ["_shi.wav", "-ka.wav", "a ka.wav"] {
+            crate::audio::write_wav(&root.join(name), &samples, 44100, 16).unwrap();
+        }
+
+        // Default auto format (romaji, no kana hints): one normalized alias
+        // per dedicated file.
+        let opts = Options::new_test(root.clone());
+        let s = generate_as(&opts, OtoType::Vcv).unwrap();
+        assert_eq!(s.entries, 3, "each dedicated file should get one alias");
+        let text = fs::read_to_string(&s.oto_path).unwrap();
+        assert_eq!(oto_aliases_for(&text, "_shi.wav"), vec!["- shi"]);
+        assert_eq!(oto_aliases_for(&text, "-ka.wav"), vec!["- ka"]);
+        assert_eq!(oto_aliases_for(&text, "a ka.wav"), vec!["a ka"]);
+        for raw in ["_shi", "-ka", "a_ka", "a-ka", "a k a"] {
+            let all = oto_aliases_for(&text, "a ka.wav");
+            assert!(!all.contains(&raw.to_string()), "raw '{}' in:\n{}", raw, text);
+        }
+
+        // Hiragana VCV normalizes dedicated entries to kana.
+        let mut hira = Options::new_test(root.clone());
+        hira.format = "hiragana".to_string();
+        let s = generate_as(&hira, OtoType::Vcv).unwrap();
+        let text = fs::read_to_string(&s.oto_path).unwrap();
+        assert_eq!(oto_aliases_for(&text, "_shi.wav"), vec!["- し"]);
+        assert_eq!(oto_aliases_for(&text, "-ka.wav"), vec!["- か"]);
+        assert_eq!(oto_aliases_for(&text, "a ka.wav"), vec!["あ か"]);
+
+        // Style 7 emits hiragana + romaji + phoneme forms for a dedicated entry.
+        let mut all = Options::new_test(root.clone());
+        all.format = "romaji".to_string();
+        all.vcv_alias = Some(7);
+        let s = generate_as(&all, OtoType::Vcv).unwrap();
+        let text = fs::read_to_string(&s.oto_path).unwrap();
+        let mut aliases = oto_aliases_for(&text, "a ka.wav");
+        aliases.sort();
+        assert_eq!(aliases, vec!["a k a", "a ka", "あ か"]);
+
+        // CVVC mode preserves dedicated VCV files as normalized VCV aliases
+        // instead of expanding them into CV aliases. Remove the previous
+        // hiragana oto.ini so auto script detection starts fresh (romaji).
+        let _ = fs::remove_file(root.join("oto.ini"));
+        let s = generate_as(&opts, OtoType::Cvvc).unwrap();
+        let text = fs::read_to_string(&s.oto_path).unwrap();
+        let a_ka = oto_aliases_for(&text, "a ka.wav");
+        assert_eq!(a_ka.len(), 1);
+        assert!(a_ka[0].starts_with("a ka"), "{:?}", a_ka);
+        assert!(!text.contains("a ka.wav=k a,"), "{}", text);
+
+        // CV mode keeps the raw file stem aliases untouched.
+        let s = generate_as(&opts, OtoType::Cv).unwrap();
+        let text = fs::read_to_string(&s.oto_path).unwrap();
+        assert_eq!(oto_aliases_for(&text, "_shi.wav"), vec!["_shi"]);
+        assert_eq!(oto_aliases_for(&text, "-ka.wav"), vec!["-ka"]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn separator_sequences_split_into_moras() {
+        let root = std::env::temp_dir().join("moresampler_rs_otogen_sep_seq_test");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let make_seq = |count: usize| -> Vec<f32> {
+            let fs_rate = 44100u32;
+            let mut samples = Vec::new();
+            for i in 0..count {
+                let freq = 200.0 + (i as f32) * 20.0;
+                let n = (fs_rate as f32 * 0.30) as usize;
+                for j in 0..n {
+                    let t = j as f32 / fs_rate as f32;
+                    let env = (std::f32::consts::PI * (t / 0.30)).sin().max(0.0);
+                    samples.push(0.3 * env * (2.0 * std::f32::consts::PI * freq * t).sin());
+                }
+                samples.extend(std::iter::repeat_n(0.0f32, (fs_rate as f32 * 0.02) as usize));
+            }
+            samples
+        };
+        crate::audio::write_wav(&root.join("ka_ki_ku_ke.wav"), &make_seq(4), 44100, 16).unwrap();
+        crate::audio::write_wav(&root.join("sa-si-su.wav"), &make_seq(3), 44100, 16).unwrap();
+        crate::audio::write_wav(&root.join("ma_mi_mu_me_ma.wav"), &make_seq(5), 44100, 16).unwrap();
+        crate::audio::write_wav(&root.join("ta.wav"), &make_seq(3), 44100, 16).unwrap();
+        fs::write(root.join("index.csv"), "ta.wav,ta/ti/tu\n").unwrap();
+
+        // CV mode: each separator token becomes its own mora entry in order.
+        // Repeated moras keep duplicate aliases instead of `_2` suffixes.
+        let opts = Options::new_test(root.clone());
+        let s = generate_as(&opts, OtoType::Cv).unwrap();
+        let text = fs::read_to_string(&s.oto_path).unwrap();
+        assert_eq!(
+            oto_aliases_for(&text, "ka_ki_ku_ke.wav"),
+            vec!["ka", "ki", "ku", "ke"]
+        );
+        assert_eq!(oto_aliases_for(&text, "sa-si-su.wav"), vec!["sa", "si", "su"]);
+        assert_eq!(
+            oto_aliases_for(&text, "ma_mi_mu_me_ma.wav"),
+            vec!["ma", "mi", "mu", "me", "ma"]
+        );
+        assert_eq!(oto_aliases_for(&text, "ta.wav"), vec!["ta", "ti", "tu"]);
+
+        // CVVC mode: sequential CVVC aliases with transitions.
+        let s = generate_as(&opts, OtoType::Cvvc).unwrap();
+        let text = fs::read_to_string(&s.oto_path).unwrap();
+        let cvvc = oto_aliases_for(&text, "ka_ki_ku_ke.wav");
+        for expected in ["- k", "ka", "k a", "a k", "ki", "i k", "ku", "u k", "ke", "k e", "e -"] {
+            assert!(
+                cvvc.contains(&expected.to_string()),
+                "missing CVVC '{}' in {:?}\n{}",
+                expected,
+                cvvc,
+                text
+            );
+        }
+        let slash = oto_aliases_for(&text, "ta.wav");
+        for expected in ["- t", "ta", "a t", "ti", "i t", "tu", "u -"] {
+            assert!(
+                slash.contains(&expected.to_string()),
+                "missing slash-sequence '{}' in {:?}\n{}",
+                expected,
+                slash,
+                text
+            );
+        }
+
+        // VCV mode: sequential VCV transitions + trailing release.
+        let s = generate_as(&opts, OtoType::Vcv).unwrap();
+        let text = fs::read_to_string(&s.oto_path).unwrap();
+        let vcv = oto_aliases_for(&text, "sa-si-su.wav");
+        for expected in ["- sa", "a si", "i su"] {
+            assert!(
+                vcv.contains(&expected.to_string()),
+                "missing VCV '{}' in {:?}\n{}",
+                expected,
+                vcv,
+                text
+            );
+        }
+        // Trailing release `u -` is emitted once (shared alias) for the bank.
+        assert!(text.contains("=u -,"), "{}", text);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn auto_detects_bank_type_and_script() {
+        let root = std::env::temp_dir().join("moresampler_rs_otogen_autodetect_test");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let samples = synthetic_tone(0.3, 220.0, 0.05);
+        crate::audio::write_wav(&root.join("ka.wav"), &samples, 44100, 16).unwrap();
+        let opts = Options::new_test(root.clone());
+        let (k, _) = detect_bank_type(&opts);
+        assert_eq!(k, OtoType::Cv);
+
+        // Continuous multi-mora recording with N row suggests CVVC.
+        let mut seq_samples = Vec::new();
+        for i in 0..4 {
+            let freq = 200.0 + i as f32 * 20.0;
+            let n = 13230usize;
+            for j in 0..n {
+                let t = j as f32 / 44100.0;
+                let env = (std::f32::consts::PI * (t / 0.3)).sin().max(0.0);
+                seq_samples.push(0.3 * env * (2.0 * std::f32::consts::PI * freq * t).sin());
+            }
+        }
+        crate::audio::write_wav(&root.join("ka-ki-ku-N.wav"), &seq_samples, 44100, 16).unwrap();
+        let (k, reason) = detect_bank_type(&opts);
+        assert_eq!(k, OtoType::Cvvc, "{}", reason);
+        assert!(reason.contains("multi-mora"), "{}", reason);
+
+        // Existing CVVC oto.ini hints also auto-select CVVC + hiragana script.
+        fs::write(
+            root.join("oto.ini"),
+            "ka-ki-ku-N.wav=- k,0,100,500,100,50\nka-ki-ku-N.wav=か,100,100,400,90,45\nka-ki-ku-N.wav=a k,200,120,300,110,100\n",
+        )
+        .unwrap();
+        let (k, _) = detect_bank_type(&opts);
+        assert_eq!(k, OtoType::Cvvc);
+        let mut opts2 = opts.clone();
+        let script = detect_bank_script(&root, &[]);
+        assert_eq!(script, Some(Script::Hiragana));
+
+        // Explicit --format romaji and --type auto parse correctly.
+        let parsed = parse_options(&osv(&[
+            root.to_str().unwrap(),
+            "--type",
+            "auto",
+            "--format",
+            "auto",
+        ]))
+        .unwrap();
+        match parsed {
+            Parsed::Run(o) => {
+                assert_eq!(o.explicit_kind(), None);
+                assert_eq!(o.format, "auto");
+            }
+            _ => panic!("expected Run"),
+        }
+        opts2.explicit_type = Some(OtoType::Vcv);
+        let s = generate_as(&opts2, OtoType::Vcv).unwrap();
+        let _ = s;
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ambiguous_n_a_alias_follows_render_type() {
+        let root = std::env::temp_dir().join("moresampler_rs_otogen_n_a_test");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let samples = synthetic_tone(0.3, 220.0, 0.05);
+        crate::audio::write_wav(&root.join("na.wav"), &samples, 44100, 16).unwrap();
+        crate::audio::write_wav(&root.join("a.wav"), &samples, 44100, 16).unwrap();
+        fs::write(root.join("index.csv"), "na.wav,n a\na.wav,a\n").unwrap();
+
+        // In VCV mode `n a` is the ん→あ transition (hiragana: ん あ), kept
+        // as a single dedicated alias and not expanded into CV aliases.
+        let mut opts = Options::new_test(root.clone());
+        opts.format = "hiragana".to_string();
+        let s = generate_as(&opts, OtoType::Vcv).unwrap();
+        let text = fs::read_to_string(&s.oto_path).unwrap();
+        assert_eq!(oto_aliases_for(&text, "na.wav"), vec!["ん あ"]);
+        assert!(!text.contains("na.wav=- な,"), "{}", text);
+
+        // In CVVC mode the same alias is the phoneme spelling of な. Remove the
+        // hiragana oto.ini first so auto script detection starts fresh.
+        let _ = fs::remove_file(root.join("oto.ini"));
+        let opts = Options::new_test(root.clone());
+        let s = generate_as(&opts, OtoType::Cvvc).unwrap();
+        let text = fs::read_to_string(&s.oto_path).unwrap();
+        for expected in ["na.wav=na,", "na.wav=n a,", "na.wav=- n,", "a.wav=a,", "a.wav=a -,"] {
+            assert!(text.contains(expected), "missing '{}' in:\n{}", expected, text);
+        }
+        assert!(!text.contains("na.wav=a -,"), "{}", text);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn format_and_exclude_control_generated_aliases() {
+        let root = std::env::temp_dir().join("moresampler_rs_otogen_fmt_test");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let samples = synthetic_tone(0.3, 220.0, 0.05);
+        for name in ["ka.wav", "si.wav", "a.wav"] {
+            crate::audio::write_wav(&root.join(name), &samples, 44100, 16).unwrap();
+        }
+        fs::write(
+            root.join("index.csv"),
+            "ka.wav,ka\nsi.wav,si\na.wav,a\n",
+        )
+        .unwrap();
+
+        // Hiragana format converts romaji index aliases (and kunrei spellings).
+        let mut opts = Options::new_test(root.clone());
+        opts.format = "hiragana".to_string();
+        let s = generate_as(&opts, OtoType::Cv).unwrap();
+        let text = fs::read_to_string(&s.oto_path).unwrap();
+        for expected in ["ka.wav=か,", "si.wav=し,", "a.wav=あ,"] {
+            assert!(text.contains(expected), "missing '{}' in:\n{}", expected, text);
+        }
+
+        // VCV style 5 = hiragana + romaji.
+        opts.vcv_alias = Some(5);
+        let s = generate_as(&opts, OtoType::Vcv).unwrap();
+        let text = fs::read_to_string(&s.oto_path).unwrap();
+        for expected in [
+            "ka.wav=か,",
+            "ka.wav=- か,",
+            "ka.wav=- ka,",
+            "ka.wav=あ か,",
+            "ka.wav=a ka,",
+            "ka.wav=ん か,",
+            "ka.wav=n ka,",
+            "si.wav=し,",
+            "si.wav=a si,",
+            "si.wav=ん し,",
+        ] {
+            assert!(text.contains(expected), "missing '{}' in:\n{}", expected, text);
+        }
+
+        // CVVC with --exclude drops phoneme aliases when other forms exist.
+        let mut opts = Options::new_test(root.clone());
+        opts.format = "hiragana".to_string();
+        opts.exclude = true;
+        let s = generate_as(&opts, OtoType::Cvvc).unwrap();
+        let text = fs::read_to_string(&s.oto_path).unwrap();
+        for expected in [
+            "ka.wav=か,",
+            "ka.wav=- k,",
+            "a.wav=a -,",
+            "si.wav=し,",
+            "si.wav=- s,",
+            "si.wav=i -,",
+        ] {
+            assert!(text.contains(expected), "missing '{}' in:\n{}", expected, text);
+        }
+        assert!(!text.contains("ka.wav=k a,"), "{}", text);
+        assert!(!text.contains("si.wav=s i,"), "{}", text);
+        // Shared boundary aliases are owned by the vowel-only recording.
+        assert!(!text.contains("ka.wav=a -,"), "{}", text);
+
+        // Romaji format converts kana index aliases back to romaji.
+        fs::write(root.join("index.csv"), "ka.wav,か\nsi.wav,し\na.wav,あ\n").unwrap();
+        let mut opts = Options::new_test(root.clone());
+        opts.format = "romaji".to_string();
+        let s = generate_as(&opts, OtoType::Cv).unwrap();
+        let text = fs::read_to_string(&s.oto_path).unwrap();
+        for expected in ["ka.wav=ka,", "si.wav=shi,", "a.wav=a,"] {
+            assert!(text.contains(expected), "missing '{}' in:\n{}", expected, text);
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn naming_options_parse_and_map_to_formats() {
+        let tmp = std::env::temp_dir().join("moresampler_rs_otogen_naming_opt_test");
+        let _ = fs::create_dir_all(&tmp);
+        let dir = tmp.to_str().unwrap();
+
+        // Legacy --format numbers keep their historical meanings.
+        for (value, want) in [
+            ("1", Naming::Hiragana),
+            ("2", Naming::Romaji),
+            ("3", Naming::English),
+            ("hiragana", Naming::Hiragana),
+            ("romaji", Naming::Romaji),
+            ("english", Naming::English),
+            ("katakana", Naming::Katakana),
+            ("kunrei", Naming::Kunrei),
+            ("koon", Naming::Kunrei),
+            ("romaji_hiragana", Naming::RomajiHiragana),
+            ("rmj+hrng", Naming::RomajiHiragana),
+            ("RMJ_HRNG", Naming::RomajiHiragana),
+            ("romaji_hiragana_katakana", Naming::RomajiHiraganaKatakana),
+            ("rmj_hrng+ktnk", Naming::RomajiHiraganaKatakana),
+            ("RMJ+HRNG+KTNK", Naming::RomajiHiraganaKatakana),
+            ("all", Naming::RomajiHiraganaKatakana),
+        ] {
+            let p = parse_options(&osv(&[dir, "--format", value])).unwrap();
+            match p {
+                Parsed::Run(o) => {
+                    assert_eq!(
+                        Naming::from_format(&o.format),
+                        Some(want),
+                        "--format {}",
+                        value
+                    );
+                }
+                _ => panic!("expected Run for --format {}", value),
+            }
+        }
+        // --naming uses the interactive prompt numbering 1..5.
+        for (value, want) in [
+            ("1", Some(Naming::Romaji)),
+            ("2", Some(Naming::Hiragana)),
+            ("3", Some(Naming::Katakana)),
+            ("4", Some(Naming::RomajiHiragana)),
+            ("5", Some(Naming::RomajiHiraganaKatakana)),
+            ("RMJ+HRNG", Some(Naming::RomajiHiragana)),
+            ("RMJ_HRNG+KTNK", Some(Naming::RomajiHiraganaKatakana)),
+            ("auto", None),
+        ] {
+            let p = parse_options(&osv(&[dir, "--naming", value])).unwrap();
+            match p {
+                Parsed::Run(o) => {
+                    assert_eq!(Naming::from_format(&o.format), want, "--naming {}", value);
+                }
+                _ => panic!("expected Run for --naming {}", value),
+            }
+        }
+        // --format auto and --naming auto both select detection.
+        for args in [
+            vec![dir, "--format", "auto"],
+            vec![dir, "--naming=auto"],
+        ] {
+            match parse_options(&osv(&args)).unwrap() {
+                Parsed::Run(o) => {
+                    assert_eq!(o.format, "auto");
+                    assert_eq!(Naming::from_format(&o.format), None);
+                }
+                _ => panic!("expected Run"),
+            }
+        }
+        assert!(parse_options(&osv(&[dir, "--format", "weird"])).is_err());
+        assert!(parse_options(&osv(&[dir, "--naming", "6"])).is_err());
+        // Style ranges: VCV 1..15, CVVC 1..8.
+        assert!(parse_options(&osv(&[dir, "--vcv", "15"])).is_ok());
+        assert!(parse_options(&osv(&[dir, "--vcv", "16"])).is_err());
+        assert!(parse_options(&osv(&[dir, "--cvvc", "8"])).is_ok());
+        assert!(parse_options(&osv(&[dir, "--cvvc", "9"])).is_err());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn naming_modes_emit_scripts_and_combinations_for_cv_vcv_cvvc() {
+        let root = std::env::temp_dir().join("moresampler_rs_otogen_naming_bank_test");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let samples = synthetic_tone(0.3, 220.0, 0.05);
+        for name in ["ka.wav", "shi.wav", "a.wav"] {
+            crate::audio::write_wav(&root.join(name), &samples, 44100, 16).unwrap();
+        }
+        fs::write(
+            root.join("index.csv"),
+            "ka.wav,ka\nshi.wav,し\na.wav,あ\n",
+        )
+        .unwrap();
+        let with_naming = |naming: &str| {
+            let mut o = Options::new_test(root.clone());
+            o.format = naming.to_string();
+            o
+        };
+
+        // CV: 1 Romaji, 2 Hiragana, 3 Katakana, 4 Romaji+Hiragana,
+        // 5 Romaji+Hiragana+Katakana.
+        for (format, ka, shi, a) in [
+            ("romaji", vec!["ka"], vec!["shi"], vec!["a"]),
+            ("hiragana", vec!["か"], vec!["し"], vec!["あ"]),
+            ("katakana", vec!["カ"], vec!["シ"], vec!["ア"]),
+            ("romaji_hiragana", vec!["ka", "か"], vec!["shi", "し"], vec!["a", "あ"]),
+            (
+                "romaji_hiragana_katakana",
+                vec!["ka", "か", "カ"],
+                vec!["shi", "し", "シ"],
+                vec!["a", "あ", "ア"],
+            ),
+        ] {
+            let s = generate_as(&with_naming(format), OtoType::Cv).unwrap();
+            assert_eq!(s.naming, naming_label(Naming::from_format(format).unwrap(), Script::Romaji));
+            let text = fs::read_to_string(&s.oto_path).unwrap();
+            assert_eq!(oto_aliases_for(&text, "ka.wav"), ka, "{} CV ka\n{}", format, text);
+            assert_eq!(oto_aliases_for(&text, "shi.wav"), shi, "{} CV shi\n{}", format, text);
+            assert_eq!(oto_aliases_for(&text, "a.wav"), a, "{} CV a\n{}", format, text);
+        }
+
+        // VCV: defaults follow the chosen naming (no phoneme aliases).
+        let s = generate_as(&with_naming("romaji"), OtoType::Vcv).unwrap();
+        let text = fs::read_to_string(&s.oto_path).unwrap();
+        for expected in ["ka.wav=- ka,", "ka.wav=a ka,", "ka.wav=n ka,", "shi.wav=- shi,", "shi.wav=a shi,"] {
+            assert!(text.contains(expected), "missing '{}' in:\n{}", expected, text);
+        }
+        assert!(!text.contains("か"), "{}", text);
+        assert!(!text.contains("カ"), "{}", text);
+        assert!(!text.contains("a k a"), "{}", text);
+
+        let s = generate_as(&with_naming("hiragana"), OtoType::Vcv).unwrap();
+        let text = fs::read_to_string(&s.oto_path).unwrap();
+        for expected in ["ka.wav=- か,", "ka.wav=あ か,", "ka.wav=ん か,", "shi.wav=- し,", "shi.wav=あ し,"] {
+            assert!(text.contains(expected), "missing '{}' in:\n{}", expected, text);
+        }
+        assert!(!text.contains("カ"), "{}", text);
+        assert!(!text.contains("- ka"), "{}", text);
+
+        let s = generate_as(&with_naming("katakana"), OtoType::Vcv).unwrap();
+        let text = fs::read_to_string(&s.oto_path).unwrap();
+        for expected in [
+            "ka.wav=- カ,",
+            "ka.wav=ア カ,",
+            "ka.wav=ン カ,",
+            "shi.wav=- シ,",
+            "shi.wav=ア シ,",
+            "a.wav=- ア,",
+            "a.wav=イ ア,",
+            "a.wav=ン ア,",
+        ] {
+            assert!(text.contains(expected), "missing '{}' in:\n{}", expected, text);
+        }
+        assert!(!text.contains("か"), "{}", text);
+        assert!(!text.contains("- ka"), "{}", text);
+
+        let s = generate_as(&with_naming("romaji_hiragana"), OtoType::Vcv).unwrap();
+        let text = fs::read_to_string(&s.oto_path).unwrap();
+        for expected in [
+            "ka.wav=- か,",
+            "ka.wav=- ka,",
+            "ka.wav=あ か,",
+            "ka.wav=a ka,",
+            "ka.wav=ん か,",
+            "ka.wav=n ka,",
+            "shi.wav=あ し,",
+            "shi.wav=a shi,",
+        ] {
+            assert!(text.contains(expected), "missing '{}' in:\n{}", expected, text);
+        }
+        assert!(!text.contains("カ"), "{}", text);
+        assert!(!text.contains("a k a"), "{}", text);
+
+        let s = generate_as(&with_naming("romaji_hiragana_katakana"), OtoType::Vcv).unwrap();
+        let text = fs::read_to_string(&s.oto_path).unwrap();
+        for expected in [
+            "ka.wav=- か,",
+            "ka.wav=- カ,",
+            "ka.wav=- ka,",
+            "ka.wav=あ か,",
+            "ka.wav=ア カ,",
+            "ka.wav=a ka,",
+            "ka.wav=ん か,",
+            "ka.wav=ン カ,",
+            "ka.wav=n ka,",
+            "shi.wav=ア シ,",
+            "shi.wav=a shi,",
+            "a.wav=- あ,",
+            "a.wav=- ア,",
+            "a.wav=- a,",
+        ] {
+            assert!(text.contains(expected), "missing '{}' in:\n{}", expected, text);
+        }
+        assert!(!text.contains("a k a"), "{}", text);
+
+        // CVVC: defaults follow the chosen naming, with phoneme boundaries.
+        let s = generate_as(&with_naming("romaji"), OtoType::Cvvc).unwrap();
+        let text = fs::read_to_string(&s.oto_path).unwrap();
+        for expected in [
+            "ka.wav=ka,",
+            "ka.wav=k a,",
+            "ka.wav=- k,",
+            "shi.wav=shi,",
+            "shi.wav=sh i,",
+            "shi.wav=- sh,",
+            "a.wav=a,",
+            "a.wav=a -,",
+        ] {
+            assert!(text.contains(expected), "missing '{}' in:\n{}", expected, text);
+        }
+        assert!(!text.contains("か"), "{}", text);
+
+        let s = generate_as(&with_naming("hiragana"), OtoType::Cvvc).unwrap();
+        let text = fs::read_to_string(&s.oto_path).unwrap();
+        for expected in [
+            "ka.wav=か,",
+            "ka.wav=k a,",
+            "ka.wav=- k,",
+            "shi.wav=し,",
+            "shi.wav=sh i,",
+            "a.wav=あ,",
+            "a.wav=a,",
+            "a.wav=a -,",
+        ] {
+            assert!(text.contains(expected), "missing '{}' in:\n{}", expected, text);
+        }
+        assert!(!text.contains("カ"), "{}", text);
+
+        let s = generate_as(&with_naming("katakana"), OtoType::Cvvc).unwrap();
+        let text = fs::read_to_string(&s.oto_path).unwrap();
+        for expected in [
+            "ka.wav=カ,",
+            "ka.wav=k a,",
+            "ka.wav=- k,",
+            "shi.wav=シ,",
+            "shi.wav=sh i,",
+            "a.wav=ア,",
+            "a.wav=a,",
+            "a.wav=a -,",
+        ] {
+            assert!(text.contains(expected), "missing '{}' in:\n{}", expected, text);
+        }
+        assert!(!text.contains("か"), "{}", text);
+        assert!(!text.contains("あ"), "{}", text);
+
+        let s = generate_as(&with_naming("romaji_hiragana"), OtoType::Cvvc).unwrap();
+        let text = fs::read_to_string(&s.oto_path).unwrap();
+        for expected in [
+            "ka.wav=か,",
+            "ka.wav=ka,",
+            "ka.wav=k a,",
+            "ka.wav=- k,",
+            "shi.wav=し,",
+            "shi.wav=shi,",
+            "shi.wav=sh i,",
+            "a.wav=あ,",
+            "a.wav=a,",
+            "a.wav=a -,",
+        ] {
+            assert!(text.contains(expected), "missing '{}' in:\n{}", expected, text);
+        }
+        assert!(!text.contains("カ"), "{}", text);
+        assert!(!text.contains("ア"), "{}", text);
+
+        let s = generate_as(&with_naming("romaji_hiragana_katakana"), OtoType::Cvvc).unwrap();
+        let text = fs::read_to_string(&s.oto_path).unwrap();
+        for expected in [
+            "ka.wav=か,",
+            "ka.wav=カ,",
+            "ka.wav=ka,",
+            "ka.wav=k a,",
+            "ka.wav=- k,",
+            "shi.wav=し,",
+            "shi.wav=シ,",
+            "shi.wav=shi,",
+            "shi.wav=sh i,",
+            "a.wav=あ,",
+            "a.wav=ア,",
+            "a.wav=a,",
+            "a.wav=a -,",
+        ] {
+            assert!(text.contains(expected), "missing '{}' in:\n{}", expected, text);
+        }
+
+        // After a Katakana run, auto detection suggests Katakana again.
+        let _ = generate_as(&with_naming("katakana"), OtoType::Cvvc).unwrap();
+        let auto = Options::new_test(root.clone());
+        assert_eq!(detect_bank_naming(&auto), Naming::Katakana);
+        let s = generate_as(&auto, OtoType::Cv).unwrap();
+        assert_eq!(s.naming, "Katakana");
+        let text = fs::read_to_string(&s.oto_path).unwrap();
+        assert_eq!(oto_aliases_for(&text, "ka.wav"), vec!["カ"]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn kunrei_naming_and_kunrei_bank_autodetection() {
+        let root = std::env::temp_dir().join("moresampler_rs_otogen_kunrei_test");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let samples = synthetic_tone(0.3, 220.0, 0.05);
+        for name in ["ka.wav", "si.wav", "ti.wav", "tu.wav", "hu.wav"] {
+            crate::audio::write_wav(&root.join(name), &samples, 44100, 16).unwrap();
+        }
+        fs::write(root.join("index.csv"), "ka.wav,か\nsi.wav,し\nti.wav,ち\ntu.wav,つ\nhu.wav,ふ\n").unwrap();
+
+        // Explicit --format kunrei converts kana aliases to Kunrei spelling.
+        let mut kunrei = Options::new_test(root.clone());
+        kunrei.format = "kunrei".to_string();
+        let s = generate_as(&kunrei, OtoType::Cv).unwrap();
+        assert_eq!(s.naming, "Kunrei Romaji");
+        let text = fs::read_to_string(&s.oto_path).unwrap();
+        assert_eq!(oto_aliases_for(&text, "ka.wav"), vec!["ka"]);
+        assert_eq!(oto_aliases_for(&text, "si.wav"), vec!["si"]);
+        assert_eq!(oto_aliases_for(&text, "ti.wav"), vec!["ti"]);
+        assert_eq!(oto_aliases_for(&text, "tu.wav"), vec!["tu"]);
+        assert_eq!(oto_aliases_for(&text, "hu.wav"), vec!["hu"]);
+
+        let s = generate_as(&kunrei, OtoType::Vcv).unwrap();
+        let text = fs::read_to_string(&s.oto_path).unwrap();
+        for expected in ["si.wav=a si,", "ti.wav=a ti,", "tu.wav=a tu,", "hu.wav=a hu,"] {
+            assert!(text.contains(expected), "missing '{}' in:\n{}", expected, text);
+        }
+        let s = generate_as(&kunrei, OtoType::Cvvc).unwrap();
+        let text = fs::read_to_string(&s.oto_path).unwrap();
+        for expected in ["si.wav=si,", "si.wav=s i,", "si.wav=- s,", "ti.wav=t i,", "tu.wav=t u,", "hu.wav=h u,"] {
+            assert!(text.contains(expected), "missing '{}' in:\n{}", expected, text);
+        }
+        assert!(!text.contains("sh i"), "{}", text);
+
+        // A Romaji bank whose existing aliases use Kunrei tokens keeps Kunrei
+        // spelling even under plain Romaji / Romaji+scripts naming.
+        fs::write(root.join("oto.ini"), "si.wav=a si,0,100,300,80,40\nti.wav=a ti,0,100,300,80,40\n").unwrap();
+        let mut romaji = Options::new_test(root.clone());
+        romaji.format = "romaji".to_string();
+        let s = generate_as(&romaji, OtoType::Cv).unwrap();
+        assert_eq!(s.naming, "Romaji (Kunrei)");
+        let text = fs::read_to_string(&s.oto_path).unwrap();
+        assert_eq!(oto_aliases_for(&text, "si.wav"), vec!["si"]);
+        assert_eq!(oto_aliases_for(&text, "ti.wav"), vec!["ti"]);
+
+        let mut combo = Options::new_test(root.clone());
+        combo.format = "romaji_hiragana_katakana".to_string();
+        let s = generate_as(&combo, OtoType::Cv).unwrap();
+        assert_eq!(s.naming, "Romaji (Kunrei) + Hiragana + Katakana");
+        let text = fs::read_to_string(&s.oto_path).unwrap();
+        assert_eq!(oto_aliases_for(&text, "si.wav"), vec!["si", "し", "シ"]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hyphen_mora_sequence_renders_cv_vcv_cvvc() {
+        let root = std::env::temp_dir().join("moresampler_rs_otogen_hyphen_seq_test");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        // Build a synthetic 8-syllable recording with subtle RMS dips between
+        // syllables (600 ms each, 4.8 s total).
+        let fs_rate = 44100u32;
+        let mut samples = Vec::new();
+        for i in 0..8 {
+            let freq = 220.0 + (i as f32) * 15.0;
+            let n = (fs_rate as f32 * 0.56) as usize;
+            for j in 0..n {
+                let t = j as f32 / fs_rate as f32;
+                let env = (std::f32::consts::PI * (t / 0.56)).sin().max(0.0);
+                samples.push(0.3 * env * (2.0 * std::f32::consts::PI * freq * t).sin());
+            }
+            samples.extend(std::iter::repeat_n(0.0f32, (fs_rate as f32 * 0.04) as usize));
+        }
+        let wav_name = "ka-ki-ku-ke-ko-ka-N-ka.wav";
+        crate::audio::write_wav(&root.join(wav_name), &samples, fs_rate, 16).unwrap();
+
+        // CV mode splits into 8 moras with strictly increasing offsets.
+        let opts = Options::new_test(root.clone());
+        let s = generate_as(&opts, OtoType::Cv).unwrap();
+        let text = fs::read_to_string(&s.oto_path).unwrap();
+        let cv_aliases = oto_aliases_for(&text, wav_name);
+        assert_eq!(cv_aliases.len(), 8, "{}", text);
+        assert_eq!(cv_aliases[0], "ka");
+        assert_eq!(cv_aliases[1], "ki");
+        assert_eq!(cv_aliases[6], "n");
+        let offsets: Vec<u32> = text
+            .lines()
+            .filter_map(|l| l.split_once('='))
+            .map(|(_, r)| r.split(',').nth(1).unwrap().parse::<u32>().unwrap())
+            .collect();
+        for w in offsets.windows(2) {
+            assert!(w[0] < w[1], "offsets should increase: {:?}", offsets);
+        }
+
+        // VCV mode produces sequential VCV transitions including `a n` and `n ka`.
+        let mut opts = Options::new_test(root.clone());
+        opts.format = "romaji".to_string();
+        let s = generate_as(&opts, OtoType::Vcv).unwrap();
+        let text = fs::read_to_string(&s.oto_path).unwrap();
+        let vcv_aliases = oto_aliases_for(&text, wav_name);
+        for expected in ["- ka", "a ki", "i ku", "u ke", "e ko", "o ka", "a n", "n ka"] {
+            assert!(
+                vcv_aliases.contains(&expected.to_string()),
+                "missing VCV '{}' in {:?}\n{}",
+                expected,
+                vcv_aliases,
+                text
+            );
+        }
+
+        // CVVC mode (hiragana + exclude) matches the standard Japanese CVVC sequence.
+        let mut opts = Options::new_test(root.clone());
+        opts.format = "hiragana".to_string();
+        opts.exclude = true;
+        let s = generate_as(&opts, OtoType::Cvvc).unwrap();
+        let text = fs::read_to_string(&s.oto_path).unwrap();
+        let cvvc_aliases = oto_aliases_for(&text, wav_name);
+        for expected in [
+            "- k", "か", "a k", "き", "i k", "く", "u k", "け", "e k", "こ", "o k", "a n", "ん",
+            "n k", "a -",
+        ] {
+            assert!(
+                cvvc_aliases.contains(&expected.to_string()),
+                "missing CVVC '{}' in {:?}\n{}",
+                expected,
+                cvvc_aliases,
+                text
+            );
+        }
+        // Repeated moras in one continuous recording must produce one entry
+        // per occurrence (duplicate aliases are valid in oto.ini).
+        assert_eq!(cvvc_aliases.len(), 17, "{:?}\n{}", cvvc_aliases, text);
+        assert_eq!(cvvc_aliases.iter().filter(|a| *a == "か").count(), 3);
+        assert_eq!(cvvc_aliases.iter().filter(|a| *a == "ん").count(), 1);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn effort_options_parse_and_default() {
+        let tmp = std::env::temp_dir().join("moresampler_rs_otogen_effort_opt_test");
+        let _ = fs::create_dir_all(&tmp);
+        let dir = tmp.to_str().unwrap();
+
+        // CLI default is `default` effort with corpus learning enabled.
+        let p = parse_options(&osv(&[dir])).unwrap();
+        match p {
+            Parsed::Run(o) => {
+                assert_eq!(o.effort, Effort::Default);
+                assert!(o.use_corpus);
+                assert!(o.corpus_dir.is_none());
+            }
+            _ => panic!("expected Run"),
+        }
+        for (args, want) in [
+            (vec![dir, "--effort", "low"], Effort::Low),
+            (vec![dir, "--effort", "HIGH"], Effort::High),
+            (vec![dir, "--effort=default"], Effort::Default),
+        ] {
+            match parse_options(&osv(&args)).unwrap() {
+                Parsed::Run(o) => assert_eq!(o.effort, want),
+                _ => panic!("expected Run"),
+            }
+        }
+        assert!(parse_options(&osv(&[dir, "--effort", "ultra"])).is_err());
+        let corpus = tmp.join("corpus");
+        match parse_options(&osv(&[dir, "--corpus", corpus.to_str().unwrap(), "--no-corpus"])).unwrap() {
+            Parsed::Run(o) => {
+                assert_eq!(o.corpus_dir.as_deref(), Some(corpus.as_path()));
+                assert!(!o.use_corpus);
+            }
+            _ => panic!("expected Run"),
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn effort_levels_run_expected_passes_and_improve_monotonically() {
+        let root = std::env::temp_dir().join("moresampler_rs_otogen_effort_gen_test");
+        let corpus = root.join("corpus");
+        let bank = root.join("bank");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&corpus).unwrap();
+        fs::create_dir_all(&bank).unwrap();
+
+        // Two distinct corpus banks (Japanese-style CV rows) with margin 60 and
+        // overlap ratio 0.5; dedupe must keep both equally weighted.
+        let moras = ["か", "き", "く", "け", "こ", "さ", "し", "す", "せ", "そ"];
+        for (name, con) in [("BankA", 140), ("BankB", 160)] {
+            let mut lines = String::new();
+            for a in moras {
+                lines.push_str(&format!("{}.wav={},0,{},100,60,30\n", a, a, con));
+            }
+            let d = corpus.join(name);
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("oto.ini"), lines).unwrap();
+        }
+
+        // Small synthetic bank: two CV recordings, a vowel-only recording and
+        // one hyphen sequence (exercises the sequence scorer too).
+        let tone = synthetic_tone(0.3, 220.0, 0.06);
+        crate::audio::write_wav(&bank.join("ka.wav"), &tone, 44100, 16).unwrap();
+        crate::audio::write_wav(&bank.join("ki.wav"), &tone, 44100, 16).unwrap();
+        crate::audio::write_wav(&bank.join("a.wav"), &tone, 44100, 16).unwrap();
+        let mut seq = synthetic_tone(0.18, 220.0, 0.0);
+        seq.extend(synthetic_tone(0.18, 247.0, 0.0));
+        crate::audio::write_wav(&bank.join("ka-ki.wav"), &seq, 44100, 16).unwrap();
+
+        let make_opts = |effort: Effort| {
+            let mut o = Options::new(bank.clone());
+            o.explicit_type = Some(OtoType::Cvvc);
+            o.format = "auto".to_string();
+            o.corpus_dir = Some(corpus.clone());
+            o.effort = effort;
+            o
+        };
+
+        let low = generate_as(&make_opts(Effort::Low), OtoType::Cvvc).unwrap();
+        assert_eq!(low.passes, 1);
+        assert_eq!(low.selected_pass, 1);
+        assert!(low.quality.is_none() && low.base_quality.is_none());
+        assert!(!low.corpus_used);
+        assert_eq!(low.corpus_banks, 0);
+        assert!(low.learning.contains("low effort"));
+        let low_text = fs::read_to_string(&low.oto_path).unwrap();
+
+        let def = generate_as(&make_opts(Effort::Default), OtoType::Cvvc).unwrap();
+        assert_eq!(def.passes, 3);
+        assert!((1..=3).contains(&def.selected_pass));
+        assert!(def.corpus_used);
+        assert_eq!(def.corpus_banks, 2);
+        assert_eq!(def.corpus_entries, 20);
+        assert!(def.learning.contains("read-only"));
+        let dq = def.quality.expect("default quality");
+        let db = def.base_quality.expect("default base quality");
+        assert!(dq <= db + 1e-9, "default {:?} vs base {:?}", dq, db);
+        let def_text = fs::read_to_string(&def.oto_path).unwrap();
+        assert_ne!(def_text, low_text, "default should refine at least some entries");
+
+        let high = generate_as(&make_opts(Effort::High), OtoType::Cvvc).unwrap();
+        assert_eq!(high.passes, 7);
+        assert!((1..=7).contains(&high.selected_pass));
+        let hq = high.quality.expect("high quality");
+        let hb = high.base_quality.expect("high base quality");
+        assert!(hq <= dq + 1e-9, "high {:?} should not exceed default {:?}", hq, dq);
+        assert!(
+            (hb - db).abs() < 1e-6,
+            "base quality must be effort-independent: {} vs {}",
+            hb,
+            db
+        );
+        assert_eq!(high.corpus_banks, 2);
+
+        // With corpus learning disabled, default still runs 3 passes and stays
+        // audio-only (base/refined candidates only).
+        let mut nc = make_opts(Effort::Default);
+        nc.use_corpus = false;
+        let nocorpus = generate_as(&nc, OtoType::Cvvc).unwrap();
+        assert_eq!(nocorpus.passes, 3);
+        assert!(!nocorpus.corpus_used);
+        assert!(nocorpus.learning.contains("--no-corpus"));
+        assert!(nocorpus.quality.unwrap() <= nocorpus.base_quality.unwrap() + 1e-9);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn encoding_option_parses_aliases_and_rejects_unknown() {
+        let tmp = std::env::temp_dir().join("moresampler_rs_otogen_enc_opt_test");
+        let _ = fs::create_dir_all(&tmp);
+        let dir = tmp.to_str().unwrap();
+        for (val, want) in [
+            ("auto", EncodingMode::Auto),
+            ("utf-8", EncodingMode::Utf8),
+            ("UTF8", EncodingMode::Utf8),
+            ("1", EncodingMode::Utf8),
+            ("shift_jis", EncodingMode::ShiftJis),
+            ("Shift-JIS", EncodingMode::ShiftJis),
+            ("sjis", EncodingMode::ShiftJis),
+            ("cp932", EncodingMode::ShiftJis),
+            ("2", EncodingMode::ShiftJis),
+            ("3", EncodingMode::Auto),
+        ] {
+            match parse_options(&osv(&[dir, "--encoding", val])).unwrap() {
+                Parsed::Run(o) => {
+                    assert_eq!(o.encoding, want, "encoding {}", val);
+                    assert!(o.explicit_encoding, "explicit flag for {}", val);
+                }
+                _ => panic!("expected Run"),
+            }
+        }
+        // Default is auto but not explicit (so the interactive prompt asks).
+        match parse_options(&osv(&[dir])).unwrap() {
+            Parsed::Run(o) => {
+                assert_eq!(o.encoding, EncodingMode::Auto);
+                assert!(!o.explicit_encoding);
+            }
+            _ => panic!("expected Run"),
+        }
+        assert!(parse_options(&osv(&[dir, "--encoding", "latin1"])).is_err());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn encoding_modes_auto_detection_and_write_behavior() {
+        let root = std::env::temp_dir().join("moresampler_rs_otogen_encoding_test");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let tone = synthetic_tone(0.25, 220.0, 0.03);
+
+        // --- ASCII bank with a kana alias: Auto falls back to UTF-8. ---
+        let bank = root.join("ascii");
+        fs::create_dir_all(&bank).unwrap();
+        crate::audio::write_wav(&bank.join("ka.wav"), &tone, 44100, 16).unwrap();
+        let mk = |mode: EncodingMode| {
+            let mut o = Options::new_test(bank.clone());
+            o.format = "hiragana".to_string();
+            o.encoding = mode;
+            o.explicit_encoding = mode != EncodingMode::Auto;
+            o
+        };
+        let s = generate_as(&mk(EncodingMode::Auto), OtoType::Cv).unwrap();
+        assert_eq!(s.encoding, "UTF-8");
+        assert!(
+            s.encoding_source.contains("default UTF-8"),
+            "{}",
+            s.encoding_source
+        );
+        let utf8_text = fs::read_to_string(&s.oto_path).unwrap();
+        assert!(utf8_text.contains("ka.wav=か,"), "{}", utf8_text);
+
+        // Explicit Shift_JIS writes CP932 bytes, keeps a raw backup, and a
+        // later Auto run detects and preserves the existing Shift_JIS file.
+        let s = generate_as(&mk(EncodingMode::ShiftJis), OtoType::Cv).unwrap();
+        assert_eq!(s.encoding, "Shift_JIS");
+        let sjis_bytes = fs::read(&s.oto_path).unwrap();
+        assert!(std::str::from_utf8(&sjis_bytes).is_err());
+        assert_eq!(crate::cp932::decode_strict(&sjis_bytes).unwrap(), utf8_text);
+        assert_eq!(
+            fs::read(bank.join("oto.ini.bak")).unwrap(),
+            utf8_text.as_bytes()
+        );
+        let s_auto = generate_as(&mk(EncodingMode::Auto), OtoType::Cv).unwrap();
+        assert_eq!(s_auto.encoding, "Shift_JIS");
+        assert!(
+            s_auto
+                .encoding_source
+                .contains("existing oto.ini is Shift_JIS"),
+            "{}",
+            s_auto.encoding_source
+        );
+        assert_eq!(fs::read(&s_auto.oto_path).unwrap(), sjis_bytes);
+
+        // character.yaml text_file_encoding is used when no existing oto.ini
+        // gives a signal (an ASCII-only existing oto.ini also counts as none).
+        fs::remove_file(bank.join("oto.ini")).unwrap();
+        fs::remove_file(bank.join("oto.ini.bak")).unwrap();
+        fs::write(bank.join("oto.ini"), "ka.wav=ka,0,100,300,50,25\n").unwrap();
+        fs::write(
+            bank.join("character.yaml"),
+            "singer_type: utau\ntext_file_encoding: shift_jis\n",
+        )
+        .unwrap();
+        let s = generate_as(&mk(EncodingMode::Auto), OtoType::Cv).unwrap();
+        assert_eq!(s.encoding, "Shift_JIS");
+        assert!(
+            s.encoding_source
+                .contains("character.yaml text_file_encoding = shift_jis"),
+            "{}",
+            s.encoding_source
+        );
+        // Explicit UTF-8 overrides the YAML hint.
+        let s = generate_as(&mk(EncodingMode::Utf8), OtoType::Cv).unwrap();
+        assert_eq!(s.encoding, "UTF-8");
+        assert!(fs::read_to_string(&s.oto_path)
+            .unwrap()
+            .contains("ka.wav=か,"));
+        fs::write(
+            bank.join("character.yaml"),
+            "text_file_encoding: \"utf-8\"\n",
+        )
+        .unwrap();
+        // The previous explicit UTF-8 write left a UTF-8 `oto.ini`; Auto
+        // prefers the existing file over `character.yaml`. Reset it to an
+        // ASCII-only file (valid in both encodings) so the YAML hint is used.
+        fs::write(bank.join("oto.ini"), "ka.wav=ka,0,100,300,50,25\n").unwrap();
+        let s = generate_as(&mk(EncodingMode::Auto), OtoType::Cv).unwrap();
+        assert_eq!(s.encoding, "UTF-8");
+        assert!(
+            s.encoding_source
+                .contains("character.yaml text_file_encoding = utf-8"),
+            "{}",
+            s.encoding_source
+        );
+        // Once a UTF-8 `oto.ini` exists, Auto keeps UTF-8 even if YAML later
+        // says Shift_JIS.
+        fs::write(
+            bank.join("character.yaml"),
+            "text_file_encoding: shift_jis\n",
+        )
+        .unwrap();
+        let s = generate_as(&mk(EncodingMode::Auto), OtoType::Cv).unwrap();
+        assert_eq!(s.encoding, "UTF-8");
+        assert!(
+            s.encoding_source
+                .contains("existing oto.ini is UTF-8"),
+            "{}",
+            s.encoding_source
+        );
+
+        // --- Japanese filename with no oto.ini/YAML -> Auto picks Shift_JIS. ---
+        let jp = root.join("jp");
+        fs::create_dir_all(&jp).unwrap();
+        let mut seq = Vec::new();
+        for i in 0..5 {
+            seq.extend(synthetic_tone(0.18, 220.0 + i as f32 * 15.0, 0.01));
+        }
+        crate::audio::write_wav(&jp.join("_かきくけこ.wav"), &seq, 44100, 16).unwrap();
+        let mut jo = Options::new_test(jp.clone());
+        jo.format = "hiragana".to_string();
+        jo.encoding = EncodingMode::Auto;
+        jo.explicit_encoding = false;
+        let s = generate_as(&jo, OtoType::Cv).unwrap();
+        assert_eq!(s.encoding, "Shift_JIS");
+        assert!(
+            s.encoding_source
+                .contains("dominant filename script is Japanese"),
+            "{}",
+            s.encoding_source
+        );
+        let bytes = fs::read(&s.oto_path).unwrap();
+        assert!(std::str::from_utf8(&bytes).is_err());
+        let text = crate::cp932::decode_strict(&bytes).unwrap();
+        assert_eq!(
+            oto_aliases_for(&text, "_かきくけこ.wav"),
+            vec!["か", "き", "く", "け", "こ"]
+        );
+
+        // --- Non-Japanese (Korean) filename -> Auto picks UTF-8. ---
+        let kr = root.join("kr");
+        fs::create_dir_all(&kr).unwrap();
+        crate::audio::write_wav(&kr.join("가.wav"), &tone, 44100, 16).unwrap();
+        let mut ko = Options::new_test(kr.clone());
+        ko.encoding = EncodingMode::Auto;
+        ko.explicit_encoding = false;
+        let s = generate_as(&ko, OtoType::Cv).unwrap();
+        assert_eq!(s.encoding, "UTF-8");
+        assert!(
+            s.encoding_source.contains("not predominantly Japanese"),
+            "{}",
+            s.encoding_source
+        );
+        let text = fs::read_to_string(&s.oto_path).unwrap();
+        assert!(text.contains("가.wav=가,"), "{}", text);
+
+        // --- Explicit Shift_JIS fails cleanly on unencodable text; Auto
+        // falls back to UTF-8 and says so. ---
+        let un = root.join("unencodable");
+        fs::create_dir_all(&un).unwrap();
+        crate::audio::write_wav(&un.join("ka.wav"), &tone, 44100, 16).unwrap();
+        fs::write(un.join("index.csv"), "ka.wav,가\n").unwrap();
+        fs::write(
+            un.join("character.yaml"),
+            "text_file_encoding: shift_jis\n",
+        )
+        .unwrap();
+        let mut uo = Options::new_test(un.clone());
+        uo.format = "romaji".to_string();
+        uo.encoding = EncodingMode::ShiftJis;
+        uo.explicit_encoding = true;
+        let err = generate_as(&uo, OtoType::Cv).unwrap_err();
+        assert!(
+            err.contains("Shift_JIS") && err.contains("not representable"),
+            "{}",
+            err
+        );
+        assert!(
+            !un.join("oto.ini").exists(),
+            "oto.ini must not be written on encoding error"
+        );
+        uo.encoding = EncodingMode::Auto;
+        uo.explicit_encoding = false;
+        let s = generate_as(&uo, OtoType::Cv).unwrap();
+        assert_eq!(s.encoding, "UTF-8");
+        assert!(
+            s.encoding_source.contains("fell back to UTF-8"),
+            "{}",
+            s.encoding_source
+        );
+        assert!(fs::read_to_string(&s.oto_path)
+            .unwrap()
+            .contains("ka.wav=가,"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn kana_seq_tone(count: usize) -> Vec<f32> {
+        let mut samples = Vec::new();
+        for i in 0..count {
+            samples.extend(synthetic_tone(0.20, 200.0 + i as f32 * 18.0, 0.015));
+        }
+        samples
+    }
+
+    #[test]
+    fn kana_sequence_names_split_automatically() {
+        let root = std::env::temp_dir().join("moresampler_rs_otogen_kana_seq_test");
+        let _ = fs::remove_dir_all(&root);
+        let tone = synthetic_tone(0.25, 220.0, 0.03);
+
+        // `かきくけこ.wav` (CV, auto naming detects Hiragana).
+        let a = root.join("a");
+        fs::create_dir_all(&a).unwrap();
+        crate::audio::write_wav(&a.join("かきくけこ.wav"), &kana_seq_tone(5), 44100, 16).unwrap();
+        let opts = Options::new_test(a.clone());
+        let (k, reason) = detect_bank_type(&opts);
+        assert_eq!(k, OtoType::Vcv, "{}", reason);
+        assert!(reason.contains("multi-mora"), "{}", reason);
+        let s = generate_as(&opts, OtoType::Cv).unwrap();
+        let text = fs::read_to_string(&s.oto_path).unwrap();
+        assert_eq!(
+            oto_aliases_for(&text, "かきくけこ.wav"),
+            vec!["か", "き", "く", "け", "こ"]
+        );
+
+        // `_かきくけこ.wav` splits the same way; VCV aliases cover every mora.
+        let b = root.join("b");
+        fs::create_dir_all(&b).unwrap();
+        crate::audio::write_wav(&b.join("_かきくけこ.wav"), &kana_seq_tone(5), 44100, 16).unwrap();
+        let mut ob = Options::new_test(b.clone());
+        ob.format = "romaji".to_string();
+        let (k, reason) = detect_bank_type(&ob);
+        assert_eq!(k, OtoType::Vcv, "{}", reason);
+        let s = generate_as(&ob, OtoType::Vcv).unwrap();
+        let text = fs::read_to_string(&s.oto_path).unwrap();
+        let aliases = oto_aliases_for(&text, "_かきくけこ.wav");
+        for expected in ["- ka", "a ki", "i ku", "u ke", "e ko", "o -"] {
+            assert!(
+                aliases.contains(&expected.to_string()),
+                "missing '{}' in {:?}\n{}",
+                expected,
+                aliases,
+                text
+            );
+        }
+        assert!(!aliases.iter().any(|a| a.contains('_')), "{:?}", aliases);
+
+        // Yoon / extended moras stay one mora: きゃきゅきょ = 3 moras.
+        let c = root.join("c");
+        fs::create_dir_all(&c).unwrap();
+        crate::audio::write_wav(&c.join("きゃきゅきょ.wav"), &kana_seq_tone(3), 44100, 16).unwrap();
+        let mut oc = Options::new_test(c.clone());
+        oc.format = "romaji".to_string();
+        let s = generate_as(&oc, OtoType::Cv).unwrap();
+        let text = fs::read_to_string(&s.oto_path).unwrap();
+        assert_eq!(
+            oto_aliases_for(&text, "きゃきゅきょ.wav"),
+            vec!["kya", "kyu", "kyo"]
+        );
+
+        // A single mora with a leading `_` stays a dedicated VCV entry.
+        let d = root.join("d");
+        fs::create_dir_all(&d).unwrap();
+        crate::audio::write_wav(&d.join("_か.wav"), &tone, 44100, 16).unwrap();
+        let mut od = Options::new_test(d.clone());
+        od.format = "hiragana".to_string();
+        let s = generate_as(&od, OtoType::Vcv).unwrap();
+        assert_eq!(s.entries, 1);
+        let text = fs::read_to_string(&s.oto_path).unwrap();
+        assert_eq!(oto_aliases_for(&text, "_か.wav"), vec!["- か"]);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}
