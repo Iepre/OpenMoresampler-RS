@@ -78,8 +78,9 @@ Options:
                             every listed spelling for each sound
                             (romaji_hiragana = ka + か, all = ka + か + カ);
                             kunrei uses Kunrei-shiki romaji (si, ti, tu, hu,
-                            sya, tya, ...) and Romaji banks whose existing
-                            aliases use Kunrei spelling keep Kunrei spellings;
+                            sya, tya, ...); romaji uses Hepburn plus the
+                            extended-row spellings from the mora table (ti =
+                            てぃ, di = でぃ, tu = てぅ, si = すぃ, dzu = づ);
                             english keeps non-Japanese aliases as-is and
                             defaults CVVC to phonemes only; legacy 1/2/3 mean
                             hiragana / romaji / english
@@ -2326,45 +2327,6 @@ fn detect_bank_script(root: &Path, candidates: &[Candidate]) -> Option<Script> {
     }
 }
 
-/// Detect whether a bank's romaji aliases follow Kunrei-shiki spelling
-/// (`si`, `ti`, `tu`, `hu`, `zi`, `sya`, `tya`, ...) rather than Hepburn
-/// (`shi`, `chi`, `tsu`, `fu`, `ji`, `sha`, `cha`, ...). Used only when the
-/// user picks Romaji naming so existing Kunrei banks keep their spelling.
-fn detect_kunrei_bank(root: &Path, candidates: &[Candidate]) -> bool {
-    const KUNREI: &[&str] = &[
-        "si", "ti", "tu", "hu", "zi", "sya", "syu", "sye", "syo", "zya", "zyu", "zye",
-        "zyo", "tya", "tyu", "tye", "tyo", "dya", "dyu", "dye", "dyo", "thi", "the",
-        "tha", "thu", "tho", "dhi", "dhe", "dha", "dhu", "dho", "twu", "dwu",
-    ];
-    const HEPBURN: &[&str] = &[
-        "shi", "chi", "tsu", "fu", "ji", "sha", "shu", "she", "sho", "ja", "ju", "je",
-        "jo", "cha", "chu", "che", "cho", "tsa", "tsi", "tse", "tso",
-    ];
-    let mut kunrei = 0usize;
-    let mut hepburn = 0usize;
-    let mut count = |alias: &str| {
-        let lower = alias.to_ascii_lowercase();
-        for tok in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
-            if tok.is_empty() {
-                continue;
-            }
-            if KUNREI.contains(&tok) {
-                kunrei += 1;
-            }
-            if HEPBURN.contains(&tok) {
-                hepburn += 1;
-            }
-        }
-    };
-    for c in candidates {
-        count(&c.alias_raw);
-    }
-    for a in existing_oto_aliases(root) {
-        count(&a);
-    }
-    kunrei > hepburn
-}
-
 /// Auto-detected alias naming suggestion shown in the interactive prompt.
 fn detect_bank_naming(opts: &Options) -> Naming {
     let mut skipped = Vec::new();
@@ -2601,11 +2563,68 @@ fn style_cvvc_flags(style: u8) -> StyleFlags {
     }
 }
 
+/// True for breath / inhale recordings (息, 吸, br, brN, `br V`, breath, ...).
+fn is_breath_stem(s: &str) -> bool {
+    let t = s.trim();
+    if t.contains('息') || t.contains('吸') {
+        return true;
+    }
+    let low = t.to_ascii_lowercase();
+    if low.starts_with("br ") || low.starts_with("breath") || low == "br" {
+        return true;
+    }
+    // `br1`..`br5`, `brr`, ...
+    if low.len() >= 2
+        && low.starts_with("br")
+        && low[2..].chars().all(|c| c.is_ascii_digit() || c == 'r')
+    {
+        return true;
+    }
+    false
+}
+
+/// `あ息` / `a息` / `ア息` end-breath stems: a single vowel (romaji, hiragana
+/// or katakana) directly followed by 息. Returns the romaji vowel.
+fn breath_end_vowel(s: &str) -> Option<&'static str> {
+    let t = s.trim();
+    let pos = t.find('息')?;
+    if pos == 0 {
+        return None;
+    }
+    let head = &t[..pos];
+    if head.contains('息') || head.contains('吸') || head.chars().any(|c| c.is_whitespace()) {
+        return None;
+    }
+    crate::otogen_mora::vowel_from_token(head)
+}
+
 /// Base aliases for one candidate in every enabled script. Explicit
-/// single-token aliases are rendered in each selected script (e.g. `si` ->
-/// `し`/`シ`, `か` -> `ka`/`カ`). Explicit multi-token aliases such as `k a`
-/// are kept verbatim and unknown aliases fall back to the raw base alias.
+/// single-token aliases are rendered in each selected script (e.g. `shi` ->
+/// `し`/`シ`, `si` -> `すぃ`/`スィ`, `か` -> `ka`/`カ`). Explicit multi-token
+/// aliases such as `k a` are kept verbatim and unknown aliases fall back to
+/// the raw base alias. Breath recordings follow real-bank conventions
+/// instead: leading `_`/`-` separators are stripped (`_息1.wav` -> `息1`) and
+/// a vowel+息 end-breath is rendered per selected script (`あ息` / `a息` /
+/// `ア息`).
 fn ctx_base_aliases(ctx: &CandCtx, scripts: &[Script]) -> Vec<String> {
+    let raw = ctx.alias_raw.trim();
+    if let Some(v) = breath_end_vowel(raw) {
+        let mut out: Vec<String> = Vec::new();
+        for &script in scripts {
+            let a = format!("{}息", crate::otogen_mora::vowel_text(v, script));
+            if !a.is_empty() && !out.contains(&a) {
+                out.push(a);
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    if is_breath_stem(raw) {
+        let stripped = raw.trim_start_matches(['_', '-']).trim();
+        let base = if stripped.is_empty() { raw } else { stripped };
+        return vec![normalize_alias(base, "sample")];
+    }
     let is_multi_token = ctx.alias_raw.split_whitespace().count() > 1;
     if ctx.from_index && is_multi_token {
         return vec![normalize_alias(&ctx.alias_raw, "sample")];
@@ -3445,8 +3464,6 @@ fn render_specs(rc: &RenderCtx, p: &RenderParams) -> Vec<EntrySpec> {
                         rc.vcv_style,
                         rc.roma_script,
                     ));
-                } else if ctx.mora.is_none() {
-                    base_aliases.push(normalize_alias(&ctx.alias_raw, "sample"));
                 } else {
                     base_aliases.extend(ctx_base_aliases(ctx, &rc.base_scripts));
                 }
@@ -3460,7 +3477,7 @@ fn render_specs(rc: &RenderCtx, p: &RenderParams) -> Vec<EntrySpec> {
                             rc.roma_script,
                         ));
                     } else {
-                        base_aliases.push(normalize_alias(&ctx.alias_raw, "sample"));
+                        base_aliases.extend(ctx_base_aliases(ctx, &rc.base_scripts));
                     }
                 }
             }
@@ -3471,8 +3488,6 @@ fn render_specs(rc: &RenderCtx, p: &RenderParams) -> Vec<EntrySpec> {
                         rc.vcv_style,
                         rc.roma_script,
                     ));
-                } else if ctx.mora.is_none() {
-                    base_aliases.push(normalize_alias(&ctx.alias_raw, "sample"));
                 } else {
                     base_aliases.extend(ctx_base_aliases(ctx, &rc.base_scripts));
                 }
@@ -3914,11 +3929,7 @@ fn generate_as(opts: &Options, kind: OtoType) -> Result<Summary, String> {
     let has_sequence = contexts.iter().any(|c| c.seq.is_some());
     let detected_script = detect_bank_script(root, &candidates);
     let naming = resolve_naming(opts, detected_script);
-    // Kunrei-shiki support: explicit `--format kunrei`, or any generated
-    // romaji on a bank whose existing aliases already use Kunrei spellings
-    // (si, ti, tu, sya, tya, ...).
-    let kunrei_bank = detect_kunrei_bank(root, &candidates);
-    let roma_script = if naming == Naming::Kunrei || kunrei_bank {
+    let roma_script = if naming == Naming::Kunrei {
         Script::Kunrei
     } else {
         Script::Romaji
@@ -4224,7 +4235,7 @@ fn naming_label(naming: Naming, roma_script: Script) -> &'static str {
 fn prompt_naming(default: Naming) -> Result<Naming, String> {
     println!();
     println!("Choose how generated aliases are named:");
-    println!("  1) Romaji        - ka, shi, ... (Kunrei spelling si, ti, tu, ... is kept for Kunrei banks)");
+    println!("  1) Romaji        - ka, shi, ... (ti = てぃ, di = でぃ, ...)");
     println!("  2) Hiragana      - か, し, ...");
     println!("  3) Katakana      - カ, シ, ...");
     println!("  4) RMJ+HRNG      - Romaji + Hiragana: both names for every sound (ka, か)");
@@ -5159,12 +5170,12 @@ mod tests {
         )
         .unwrap();
 
-        // Hiragana format converts romaji index aliases (and kunrei spellings).
+        // Hiragana format converts romaji index aliases (si -> すぃ).
         let mut opts = Options::new_test(root.clone());
         opts.format = "hiragana".to_string();
         let s = generate_as(&opts, OtoType::Cv).unwrap();
         let text = fs::read_to_string(&s.oto_path).unwrap();
-        for expected in ["ka.wav=か,", "si.wav=し,", "a.wav=あ,"] {
+        for expected in ["ka.wav=か,", "si.wav=すぃ,", "a.wav=あ,"] {
             assert!(text.contains(expected), "missing '{}' in:\n{}", expected, text);
         }
 
@@ -5180,9 +5191,9 @@ mod tests {
             "ka.wav=a ka,",
             "ka.wav=ん か,",
             "ka.wav=n ka,",
-            "si.wav=し,",
+            "si.wav=すぃ,",
             "si.wav=a si,",
-            "si.wav=ん し,",
+            "si.wav=ん すぃ,",
         ] {
             assert!(text.contains(expected), "missing '{}' in:\n{}", expected, text);
         }
@@ -5197,7 +5208,7 @@ mod tests {
             "ka.wav=か,",
             "ka.wav=- k,",
             "a.wav=a -,",
-            "si.wav=し,",
+            "si.wav=すぃ,",
             "si.wav=- s,",
             "si.wav=i -,",
         ] {
@@ -5517,7 +5528,7 @@ mod tests {
     }
 
     #[test]
-    fn kunrei_naming_and_kunrei_bank_autodetection() {
+    fn kunrei_naming_option_and_hepburn_default() {
         let root = std::env::temp_dir().join("moresampler_rs_otogen_kunrei_test");
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
@@ -5551,23 +5562,94 @@ mod tests {
         }
         assert!(!text.contains("sh i"), "{}", text);
 
-        // A Romaji bank whose existing aliases use Kunrei tokens keeps Kunrei
-        // spelling even under plain Romaji / Romaji+scripts naming.
+        // Romaji naming uses Hepburn even when existing oto.ini has Kunrei tokens
+        // (no automatic Kunrei bank detection).
         fs::write(root.join("oto.ini"), "si.wav=a si,0,100,300,80,40\nti.wav=a ti,0,100,300,80,40\n").unwrap();
         let mut romaji = Options::new_test(root.clone());
         romaji.format = "romaji".to_string();
         let s = generate_as(&romaji, OtoType::Cv).unwrap();
-        assert_eq!(s.naming, "Romaji (Kunrei)");
+        assert_eq!(s.naming, "Romaji");
         let text = fs::read_to_string(&s.oto_path).unwrap();
-        assert_eq!(oto_aliases_for(&text, "si.wav"), vec!["si"]);
-        assert_eq!(oto_aliases_for(&text, "ti.wav"), vec!["ti"]);
+        assert_eq!(oto_aliases_for(&text, "si.wav"), vec!["shi"]);
+        assert_eq!(oto_aliases_for(&text, "ti.wav"), vec!["chi"]);
 
         let mut combo = Options::new_test(root.clone());
         combo.format = "romaji_hiragana_katakana".to_string();
         let s = generate_as(&combo, OtoType::Cv).unwrap();
-        assert_eq!(s.naming, "Romaji (Kunrei) + Hiragana + Katakana");
+        assert_eq!(s.naming, "Romaji + Hiragana + Katakana");
         let text = fs::read_to_string(&s.oto_path).unwrap();
-        assert_eq!(oto_aliases_for(&text, "si.wav"), vec!["si", "し", "シ"]);
+        assert_eq!(oto_aliases_for(&text, "si.wav"), vec!["shi", "し", "シ"]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extended_rows_and_ambiguous_romaji_resolve_to_extended_kana() {
+        let root = std::env::temp_dir().join("moresampler_rs_otogen_extended_test");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let samples = synthetic_tone(0.3, 220.0, 0.05);
+        for name in ["ti.wav", "di.wav", "すぁ.wav", "chi.wav", "shi.wav", "うぁ.wav", "つょ.wav"] {
+            crate::audio::write_wav(&root.join(name), &samples, 44100, 16).unwrap();
+        }
+
+        let mut opts = Options::new_test(root.clone());
+        opts.format = "romaji_hiragana_katakana".to_string();
+        opts.vcv_alias = Some(5);
+        let s = generate_as(&opts, OtoType::Cv).unwrap();
+        let text = fs::read_to_string(&s.oto_path).unwrap();
+        assert_eq!(oto_aliases_for(&text, "ti.wav"), vec!["ti", "てぃ", "ティ"]);
+        assert_eq!(oto_aliases_for(&text, "di.wav"), vec!["di", "でぃ", "ディ"]);
+        assert_eq!(oto_aliases_for(&text, "すぁ.wav"), vec!["swa", "すぁ", "スァ"]);
+        assert_eq!(oto_aliases_for(&text, "chi.wav"), vec!["chi", "ち", "チ"]);
+        assert_eq!(oto_aliases_for(&text, "shi.wav"), vec!["shi", "し", "シ"]);
+        assert_eq!(oto_aliases_for(&text, "うぁ.wav"), vec!["wha", "うぁ", "ウァ"]);
+        assert_eq!(oto_aliases_for(&text, "つょ.wav"), vec!["tsyo", "つょ", "ツョ"]);
+
+        // Extended-row recordings expand into full VCV contexts too.
+        let s = generate_as(&opts, OtoType::Vcv).unwrap();
+        let text = fs::read_to_string(&s.oto_path).unwrap();
+        for expected in [
+            "ti.wav=- ti,",
+            "ti.wav=あ てぃ,",
+            "ti.wav=a ti,",
+            "di.wav=ん でぃ,",
+            "すぁ.wav=- swa,",
+            "すぁ.wav=あ すぁ,",
+        ] {
+            assert!(text.contains(expected), "missing '{}' in:\n{}", expected, text);
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn breath_aliases_follow_bank_conventions() {
+        let root = std::env::temp_dir().join("moresampler_rs_otogen_breath_test");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let samples = synthetic_tone(0.3, 220.0, 0.05);
+        for name in ["_息1.wav", "あ息.wav", "br1.wav", "br aa.wav", "吸う.wav", "ka.wav"] {
+            crate::audio::write_wav(&root.join(name), &samples, 44100, 16).unwrap();
+        }
+
+        let mut opts = Options::new_test(root.clone());
+        opts.format = "romaji_hiragana_katakana".to_string();
+        for kind in [OtoType::Cv, OtoType::Vcv, OtoType::Cvvc] {
+            let s = generate_as(&opts, kind).unwrap();
+            let text = fs::read_to_string(&s.oto_path).unwrap();
+            assert_eq!(oto_aliases_for(&text, "_息1.wav"), vec!["息1"], "{}", text);
+            assert_eq!(
+                oto_aliases_for(&text, "あ息.wav"),
+                vec!["a息", "あ息", "ア息"],
+                "{}",
+                text
+            );
+            assert_eq!(oto_aliases_for(&text, "br1.wav"), vec!["br1"], "{}", text);
+            assert_eq!(oto_aliases_for(&text, "br aa.wav"), vec!["br aa"], "{}", text);
+            assert_eq!(oto_aliases_for(&text, "吸う.wav"), vec!["吸う"], "{}", text);
+            // Breath recordings are never expanded into VCV contexts.
+            assert!(!text.contains("a 息1"), "{}", text);
+            assert!(!text.contains("a 息"), "{}", text);
+        }
         let _ = fs::remove_dir_all(&root);
     }
 

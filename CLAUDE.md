@@ -15,7 +15,7 @@ All commands run inside `rust-resampler/`:
 
 - Build release binary: `cargo build --release`
   → `rust-resampler/target/release/moresampler-rs.exe`
-- Run all tests: `cargo test` (57 tests)
+- Run all tests: `cargo test` (62 tests)
 - DSP self-test: `cargo run --release -- --selftest`
 - Print version: `cargo run --release -- --version`
 - Otogen on a voicebank: `cargo run --release -- --otogen <voicebank_dir>`
@@ -28,14 +28,14 @@ All commands run inside `rust-resampler/`:
 |---|---|
 | `rust-resampler/src/main.rs` | Entry point and mode dispatcher (resampler / otogen / wavtool / llsm) |
 | `rust-resampler/src/args.rs` | Argument parsing for all modes |
-| `rust-resampler/src/resampler.rs` | Resampler mode: sample render pipeline |
+| `rust-resampler/src/resampler.rs` | Resampler mode: sample render pipeline, `.rsr` analysis cache load/save |
 | `rust-resampler/src/flags.rs` | UTAU flag parsing (33 standard + OpenUtau expression flags) |
-| `rust-resampler/src/dsp.rs` | YIN F0 analysis, time mapping, TD-PSOLA synthesis, formant/gender warp |
+| `rust-resampler/src/dsp.rs` | YIN F0 analysis + clarity, time mapping, TD-PSOLA synthesis, formant/gender warp, `.rsr` cache format |
 | `rust-resampler/src/effects.rs` | Flag effect implementations (breathiness, low-pass, tension, ...) |
 | `rust-resampler/src/audio.rs` | WAV/AIFF reading/writing, interpolation, sinc resampling |
 | `rust-resampler/src/config.rs` | `moreconfig.txt` support |
 | `rust-resampler/src/otogen.rs` | Native otogen: prompts, WAV scan, timing analysis, encoding, effort levels |
-| `rust-resampler/src/otogen_mora.rs` | Japanese mora table: kana/romaji conversion, mora sequence splitting |
+| `rust-resampler/src/otogen_mora.rs` | 260-entry Japanese mora table: kana/romaji conversion, extended rows, mora sequence splitting |
 | `rust-resampler/src/otogen_learn.rs` | Read-only timing priors from the OpenUtau Singers corpus |
 | `rust-resampler/src/cp932.rs` | Built-in Shift_JIS / Windows-31J (CP932) codec |
 | `rust-resampler/tools/compare.py` | A/B comparison helper for rendered samples |
@@ -56,6 +56,11 @@ All commands run inside `rust-resampler/`:
 - **Encoding safety**: writing `oto.ini` in Shift_JIS must fail cleanly when
   a character cannot be encoded in CP932 — no partial write, keep the old
   `oto.ini` and its `.bak` untouched.
+- **Analysis cache**: `.rsr` is an optional sidecar next to the input WAV
+  (`RSR1`, validated by sample rate, hop, F0 range, source size and mtime).
+  It must never change rendered audio, must be written atomically with a
+  unique temp file, must fail silently on read-only folders, and `_f` bypasses
+  both reading and writing it.
 - Release profile: `opt-level 3`, fat LTO, 1 codegen unit, `panic = "abort"`,
   stripped binary.
 

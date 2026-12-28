@@ -258,7 +258,51 @@ pub fn run_resampler(argv: &[OsString]) -> ExitCode {
         args.length_require as f64
     };
 
-    let analysis = crate::dsp::analyze(&x, fs, cfg.analysis_f0_min, cfg.analysis_f0_max);
+    let cache_path = args.in_path.with_extension("rsr");
+    let (src_len, src_mtime_ns) = std::fs::metadata(&args.in_path)
+        .ok()
+        .map(|m| {
+            let len = m.len();
+            let mt = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            (len, mt)
+        })
+        .unwrap_or((0, 0));
+
+    let cached_analysis = if !args.flags.skip_llsm && src_len > 0 {
+        crate::dsp::Analysis::load_rsr(
+            &cache_path,
+            fs,
+            cfg.analysis_f0_min,
+            cfg.analysis_f0_max,
+            src_len,
+            src_mtime_ns,
+        )
+    } else {
+        None
+    };
+
+    let analysis = match cached_analysis {
+        Some(a) => a,
+        None => {
+            let a = crate::dsp::analyze(&x, fs, cfg.analysis_f0_min, cfg.analysis_f0_max);
+            // `_f` (`skip_llsm`) bypasses the cache completely: no read, no write.
+            if !args.flags.skip_llsm && src_len > 0 {
+                let _ = a.save_rsr(
+                    &cache_path,
+                    cfg.analysis_f0_min,
+                    cfg.analysis_f0_max,
+                    src_len,
+                    src_mtime_ns,
+                );
+            }
+            a
+        }
+    };
     let map = crate::dsp::TimeMap::build(&args, total_dur, &cfg);
     let note_hz = crate::dsp::note_frequency(&args, &args.flags);
     let out_len = crate::dsp::output_frame_count(length_sec, fs);

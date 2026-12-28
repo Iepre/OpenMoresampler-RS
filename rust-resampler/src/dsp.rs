@@ -21,7 +21,14 @@ pub struct Analysis {
     pub f0: Vec<f32>,
     /// F0 interpolated across unvoiced gaps and smoothed over ~0.1 s.
     pub f0_smooth: Vec<f32>,
+    /// Per-frame periodicity clarity in [0, 1] (1 = clean periodic vowel,
+    /// 0 = unvoiced/noise), derived from YIN's normalised difference minimum.
+    pub clarity: Vec<f32>,
 }
+
+/// Magic header for `.rsr` analysis cache files (version 1).
+const RSR_MAGIC: &[u8; 4] = b"RSR1";
+const RSR_VERSION: u32 = 1;
 
 impl Analysis {
     pub fn voiced_count(&self) -> usize {
@@ -53,6 +60,152 @@ impl Analysis {
         let frac = (pos - i as f64) as f32;
         self.f0_smooth[i] * (1.0 - frac) + self.f0_smooth[i + 1] * frac
     }
+
+    /// Load a cached `.rsr` analysis file if it matches the source audio
+    /// metadata and analysis parameters.
+    pub fn load_rsr(
+        path: &std::path::Path,
+        expected_fs: u32,
+        expected_fmin: f32,
+        expected_fmax: f32,
+        src_len: u64,
+        src_mtime_ns: u128,
+    ) -> Option<Self> {
+        let bytes = std::fs::read(path).ok()?;
+        // Header: 4 (magic) + 4 (ver) + 4 (fs) + 4 (hop) + 4 (fmin) + 4 (fmax)
+        //       + 8 (src_len) + 16 (src_mtime_ns) + 4 (nframes) = 52 bytes.
+        if bytes.len() < 52 || &bytes[0..4] != RSR_MAGIC {
+            return None;
+        }
+        let r_u32 = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
+        let r_f32 = |o: usize| f32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
+        let r_u64 = |o: usize| u64::from_le_bytes(bytes[o..o + 8].try_into().unwrap());
+        let r_u128 = |o: usize| u128::from_le_bytes(bytes[o..o + 16].try_into().unwrap());
+
+        if r_u32(4) != RSR_VERSION {
+            return None;
+        }
+        let fs = r_u32(8);
+        let hop = r_u32(12) as usize;
+        let fmin = r_f32(16);
+        let fmax = r_f32(20);
+        let cached_len = r_u64(24);
+        let cached_mtime = r_u128(32);
+        let nframes = r_u32(48) as usize;
+
+        if fs != expected_fs
+            || hop == 0
+            || hop != hop_from_fs(fs)
+            || (fmin - expected_fmin).abs() > 0.01
+            || (fmax - expected_fmax).abs() > 0.01
+            || cached_len != src_len
+            || cached_mtime != src_mtime_ns
+        {
+            return None;
+        }
+        let expected_bytes = 52usize.checked_add(nframes.checked_mul(12)?)?;
+        if bytes.len() != expected_bytes {
+            return None;
+        }
+        let mut f0 = Vec::with_capacity(nframes);
+        let mut f0_smooth = Vec::with_capacity(nframes);
+        let mut clarity = Vec::with_capacity(nframes);
+        let mut o = 52usize;
+        for _ in 0..nframes {
+            let v = r_f32(o);
+            if !v.is_finite() || v < 0.0 {
+                return None;
+            }
+            f0.push(v);
+            o += 4;
+        }
+        for _ in 0..nframes {
+            let v = r_f32(o);
+            if !v.is_finite() || v < 0.0 {
+                return None;
+            }
+            f0_smooth.push(v);
+            o += 4;
+        }
+        for _ in 0..nframes {
+            let v = r_f32(o);
+            if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                return None;
+            }
+            clarity.push(v);
+            o += 4;
+        }
+        Some(Analysis {
+            fs,
+            hop,
+            f0,
+            f0_smooth,
+            clarity,
+        })
+    }
+
+    /// Persist this analysis to a `.rsr` cache file atomically so concurrent
+    /// renders never observe a partially written file.
+    pub fn save_rsr(
+        &self,
+        path: &std::path::Path,
+        fmin: f32,
+        fmax: f32,
+        src_len: u64,
+        src_mtime_ns: u128,
+    ) -> std::io::Result<()> {
+        let nframes = self.f0.len();
+        if self.f0_smooth.len() != nframes || self.clarity.len() != nframes {
+            return Ok(());
+        }
+        let mut buf = Vec::with_capacity(52 + nframes * 12);
+        buf.extend_from_slice(RSR_MAGIC);
+        buf.extend_from_slice(&RSR_VERSION.to_le_bytes());
+        buf.extend_from_slice(&self.fs.to_le_bytes());
+        buf.extend_from_slice(&(self.hop as u32).to_le_bytes());
+        buf.extend_from_slice(&fmin.to_le_bytes());
+        buf.extend_from_slice(&fmax.to_le_bytes());
+        buf.extend_from_slice(&src_len.to_le_bytes());
+        buf.extend_from_slice(&src_mtime_ns.to_le_bytes());
+        buf.extend_from_slice(&(nframes as u32).to_le_bytes());
+        for &v in &self.f0 {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        for &v in &self.f0_smooth {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        for &v in &self.clarity {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        // Unique per process and per save call: OpenUtau renders several notes
+        // of the same sample in parallel threads, and they must not share a
+        // temporary file. The leading dot keeps the temp file hidden next to
+        // the voicebank's WAVs; failed saves clean it up.
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_name = format!(
+            ".{}.{}.{}.rsr.tmp",
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("cache"),
+            std::process::id(),
+            seq
+        );
+        let tmp = path.with_file_name(tmp_name);
+        if let Err(e) = std::fs::write(&tmp, &buf) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            // If another process won the race and wrote the cache first, ignore.
+            if path.is_file() {
+                return Ok(());
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
 }
 
 /// Estimate the F0 contour of a mono signal using a YIN-style difference
@@ -83,6 +236,7 @@ fn analyze_impl(x: &[f32], fs: u32, fmin: f32, fmax: f32, classic: bool) -> Anal
         hop,
         f0: vec![0.0; nframes],
         f0_smooth: vec![0.0; nframes],
+        clarity: vec![0.0; nframes],
     };
     if x.len() < 64 {
         return blank();
@@ -140,6 +294,7 @@ fn analyze_impl(x: &[f32], fs: u32, fmin: f32, fmax: f32, classic: bool) -> Anal
     let mut diff = vec![0.0f32; maxlag + 1];
     let mut dnorm = vec![0.0f32; maxlag + 1];
     let mut f0 = vec![0.0f32; nframes];
+    let mut clarity = vec![0.0f32; nframes];
 
     for i in 0..nframes {
         let center = i as f64 * hop as f64 / d as f64;
@@ -235,6 +390,7 @@ fn analyze_impl(x: &[f32], fs: u32, fmin: f32, fmax: f32, classic: bool) -> Anal
         let f = fs_d as f32 / tau_ref;
         if f >= fmin * 0.9 && f <= fmax * 1.1 {
             f0[i] = f;
+            clarity[i] = (1.0 - dnorm[best_tau]).clamp(0.0, 1.0);
         }
     }
 
@@ -371,11 +527,33 @@ fn analyze_impl(x: &[f32], fs: u32, fmin: f32, fmax: f32, classic: bool) -> Anal
         }
     }
 
+    // Mildly smooth clarity over ~15 ms so periodic strength changes
+    // gradually at consonant-vowel joins.
+    let mut clarity_s = clarity;
+    if nframes >= 3 {
+        let mut tmp = clarity_s.clone();
+        for k in 0..nframes {
+            if f0c[k] > 0.0 && tmp[k] == 0.0 {
+                // Bridged dropout frame: blend with neighbours below.
+                let l = if k > 0 { tmp[k - 1] } else { 0.5 };
+                let r = if k + 1 < nframes { tmp[k + 1] } else { 0.5 };
+                tmp[k] = 0.5 * (l + r);
+            }
+        }
+        for k in 0..nframes {
+            let a = k.saturating_sub(1);
+            let b = (k + 2).min(nframes);
+            let sum: f32 = tmp[a..b].iter().sum();
+            clarity_s[k] = sum / (b - a) as f32;
+        }
+    }
+
     Analysis {
         fs,
         hop,
         f0: f0c,
         f0_smooth: smooth,
+        clarity: clarity_s,
     }
 }
 
@@ -1182,6 +1360,101 @@ mod tests {
         let x = vec![0.0f32; 44100];
         let a = analyze(&x, 44100, 80.0, 800.0);
         assert_eq!(a.voiced_count(), 0);
+        assert!(a.clarity.iter().all(|&c| c == 0.0));
+    }
+
+    #[test]
+    fn clarity_is_high_for_periodic_voiced_frames() {
+        let fs = 44100;
+        let x = sine(220.0, fs, 0.5);
+        let a = analyze(&x, fs, 80.0, 800.0);
+        assert_eq!(a.clarity.len(), a.f0.len());
+        let mid = a.f0.len() / 2;
+        assert!(a.f0[mid] > 0.0);
+        assert!(a.clarity[mid] > 0.9, "clarity={}", a.clarity[mid]);
+        assert!(a.clarity.iter().all(|&c| (0.0..=1.0).contains(&c)));
+        // The classic analysis exposes the same field shape (otogen timing
+        // only reads `f0`, so its low-effort output stays byte-identical).
+        let c = analyze_classic(&x, fs, 80.0, 800.0);
+        assert_eq!(c.clarity.len(), c.f0.len());
+        let cmid = c.f0.len() / 2;
+        assert!((c.f0[cmid] - 220.0).abs() < 4.0, "classic f0={}", c.f0[cmid]);
+        assert!(c.clarity[cmid] > 0.9, "classic clarity={}", c.clarity[cmid]);
+    }
+
+    #[test]
+    fn rsr_cache_roundtrip_and_validation() {
+        let fs = 44100;
+        let x = sine(220.0, fs, 0.3);
+        let a = analyze(&x, fs, 80.0, 800.0);
+        assert!(a.voiced_count() > 10);
+        let path = std::env::temp_dir().join(format!(
+            "moresampler_rs_rsr_test_{}.rsr",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        a.save_rsr(&path, 80.0, 800.0, 12345, 999).unwrap();
+        let b = Analysis::load_rsr(&path, fs, 80.0, 800.0, 12345, 999).expect("cache hit");
+        assert_eq!(a.f0, b.f0);
+        assert_eq!(a.f0_smooth, b.f0_smooth);
+        assert_eq!(a.clarity, b.clarity);
+        assert_eq!(a.hop, b.hop);
+        // Source size, mtime, f0 range and output rate must all match.
+        assert!(Analysis::load_rsr(&path, fs, 80.0, 800.0, 12346, 999).is_none());
+        assert!(Analysis::load_rsr(&path, fs, 80.0, 800.0, 12345, 1000).is_none());
+        assert!(Analysis::load_rsr(&path, fs, 70.0, 800.0, 12345, 999).is_none());
+        assert!(Analysis::load_rsr(&path, 48000, 80.0, 800.0, 12345, 999).is_none());
+        // A stored NaN is rejected rather than propagated into synthesis.
+        let mut nan_bytes = std::fs::read(&path).unwrap();
+        nan_bytes[52..56].copy_from_slice(&f32::NAN.to_le_bytes());
+        std::fs::write(&path, &nan_bytes).unwrap();
+        assert!(Analysis::load_rsr(&path, fs, 80.0, 800.0, 12345, 999).is_none());
+        // Truncated and garbage files are rejected.
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[52..56].copy_from_slice(&a.f0[0].to_le_bytes());
+        std::fs::write(&path, &bytes[..bytes.len() - 4]).unwrap();
+        assert!(Analysis::load_rsr(&path, fs, 80.0, 800.0, 12345, 999).is_none());
+        std::fs::write(&path, b"RSR1xxxx").unwrap();
+        assert!(Analysis::load_rsr(&path, fs, 80.0, 800.0, 12345, 999).is_none());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn rsr_cache_concurrent_saves_are_atomic() {
+        let fs = 44100;
+        let a = analyze(&sine(220.0, fs, 0.2), fs, 80.0, 800.0);
+        let dir = std::env::temp_dir().join(format!(
+            "moresampler_rs_rsr_conc_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("in.rsr");
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let a = a.clone();
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..8 {
+                        a.save_rsr(&path, 80.0, 800.0, 12345, 999).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let b = Analysis::load_rsr(&path, fs, 80.0, 800.0, 12345, 999)
+            .expect("concurrent saves must leave a valid cache");
+        assert_eq!(a.f0, b.f0);
+        // No temporary files may be left behind.
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["in.rsr".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -83,17 +83,12 @@ pub fn kana_to_katakana(s: &str) -> String {
 }
 
 /// Standard Hepburn spellings take precedence over literal romanisation
-/// aliases from the table (the table maps `si` to `すぃ`/swi, but UTAU
-/// voicebanks named `si.wav` almost always mean `し`; likewise `ti`, `tu`,
-/// `fu`, `zi`, `di`, `du`, `wo`).
+/// aliases from the table (`fu` -> `ふ`, `wo` -> `を`, `ja/ju/je/jo` ->
+/// `じゃ/じゅ/じぇ/じょ`). Extended-row spellings (`ti` -> `てぃ`, `di` -> `でぃ`,
+/// `si` -> `すぃ`, `zi` -> `ずぃ`, `tu` -> `てぅ`, `du` -> `でぅ`) resolve
+/// directly from `JP_MORA_TABLE`.
 const ROMAJI_OVERRIDES: &[(&str, &str)] = &[
-    ("si", "し"),
-    ("ti", "ち"),
-    ("tu", "つ"),
     ("fu", "ふ"),
-    ("zi", "じ"),
-    ("di", "ぢ"),
-    ("du", "づ"),
     ("wo", "を"),
     // Hepburn `ja/ju/je/jo` are the common spellings of じゃ/じゅ/じぇ/じょ.
     ("ja", "じゃ"),
@@ -110,7 +105,8 @@ const KANA_OVERRIDES: &[(&str, &str)] = &[
     ("ふ", "fu"),
     ("じ", "ji"),
     ("ぢ", "di"),
-    ("づ", "du"),
+    // `du` now names the extended-row でぅ, so づ uses `dzu` to stay unique.
+    ("づ", "dzu"),
     ("を", "wo"),
     ("ゐ", "wi"),
     ("ゑ", "we"),
@@ -217,6 +213,15 @@ fn build_from_romaji(romaji: &str) -> Option<Mora> {
     let kana = kana_to_hiragana(romaji_to_kana(romaji)?);
     let (consonant, vowel) = if romaji == "n" {
         ("n".to_string(), None)
+    } else if romaji.chars().count() >= 2
+        && romaji
+            .chars()
+            .all(|c| VOWELS.contains(&c.to_string().as_str()))
+    {
+        // Long-vowel / diphthong glides (`aa`, `ei`, `ou`, ...): the whole
+        // token is vocalic, so the mora is vowel-only like あ/い/う.
+        let last_s = romaji.chars().last()?.to_string();
+        ("".to_string(), Some(last_s))
     } else {
         let last = romaji.chars().last()?;
         let last_s = last.to_string();
@@ -600,6 +605,58 @@ static JP_MORA_TABLE: &[(&str, &str)] = &[
     ("vyu", "ゔゅ"),
     ("vyo", "ゔょ"),
     ("fye", "ふぇ"),
+    // Extended glide rows used by modern VCV reclists (すぁ, ずぁ, ぬぁ, ぶぁ,
+    // ぷぁ, むぁ, るぁ, ... and their ぃ/ぅ/ぇ/ぉ siblings) plus the う-row
+    // small set (`wha` follows the Windows IME spelling of うぁ).
+    ("wha", "うぁ"),
+    ("whi", "うぃ"),
+    ("whu", "うぅ"),
+    ("whe", "うぇ"),
+    ("who", "うぉ"),
+    ("oha", "おぁ"),
+    ("swa", "すぁ"),
+    ("swu", "すぅ"),
+    ("swe", "すぇ"),
+    ("swo", "すぉ"),
+    ("zwa", "ずぁ"),
+    ("zwu", "ずぅ"),
+    ("zwe", "ずぇ"),
+    ("zwo", "ずぉ"),
+    ("tsyo", "つょ"),
+    ("dza", "づぁ"),
+    ("dzi", "づぃ"),
+    ("dzu", "づ"),
+    ("dze", "づぇ"),
+    ("dzo", "づぉ"),
+    ("nwa", "ぬぁ"),
+    ("nwi", "ぬぃ"),
+    ("nwu", "ぬぅ"),
+    ("nwe", "ぬぇ"),
+    ("nwo", "ぬぉ"),
+    ("bwa", "ぶぁ"),
+    ("bwi", "ぶぃ"),
+    ("bwu", "ぶぅ"),
+    ("bwe", "ぶぇ"),
+    ("bwo", "ぶぉ"),
+    ("pwa", "ぷぁ"),
+    ("pwi", "ぷぃ"),
+    ("pwu", "ぷぅ"),
+    ("pwe", "ぷぇ"),
+    ("pwo", "ぷぉ"),
+    ("mwa", "むぁ"),
+    ("mwi", "むぃ"),
+    ("mwu", "むぅ"),
+    ("mwe", "むぇ"),
+    ("mwo", "むぉ"),
+    ("rwa", "るぁ"),
+    ("rwi", "るぃ"),
+    ("rwu", "るぅ"),
+    ("rwe", "るぇ"),
+    ("rwo", "るぉ"),
+    // Long-vowel / diphthong spellings used by mixed JP reclists.
+    ("aa", "あぁ"),
+    ("ei", "えぃ"),
+    ("ou", "おぅ"),
 ];
 
 fn is_kana_scalar(c: char) -> bool {
@@ -755,17 +812,22 @@ mod tests {
         let sha = parse_mora("sha").unwrap();
         assert_eq!(sha.consonant, "sh");
         assert_eq!(sha.vowel(), Some("a"));
-        // Kunrei/nihon-shiki spellings used by UTAU voicebanks.
+        // Canonical Hepburn tokens (shi/chi/tsu/ji/...) keep their own kana;
+        // the `si/ti/tu/zi/di/du` spellings resolve to the extended-row sounds
+        // (すぃ/てぃ/てぅ/ずぃ/でぃ/でぅ) directly from the table.
         for (romaji, kana, cons) in [
-            ("si", "し", "s"),
+            ("si", "すぃ", "s"),
             ("shi", "し", "sh"),
-            ("ti", "ち", "t"),
-            ("tu", "つ", "t"),
+            ("chi", "ち", "ch"),
+            ("ti", "てぃ", "t"),
+            ("tu", "てぅ", "t"),
+            ("tsu", "つ", "ts"),
             ("fu", "ふ", "f"),
             ("hu", "ふ", "h"),
-            ("zi", "じ", "z"),
-            ("di", "ぢ", "d"),
-            ("du", "づ", "d"),
+            ("zi", "ずぃ", "z"),
+            ("ji", "じ", "j"),
+            ("di", "でぃ", "d"),
+            ("du", "でぅ", "d"),
             ("wo", "を", "w"),
         ] {
             let m = parse_mora(romaji).unwrap_or_else(|| panic!("{} should parse", romaji));
@@ -1053,23 +1115,48 @@ mod tests {
             assert_eq!(m.display(Script::Kunrei), kunrei, "{} Kunrei", kana);
             assert_eq!(m.kunrei(), kunrei, "{} kunrei()", kana);
         }
-        // Kunrei spelling tokens parse back to the same mora.
+        // Extended-row tokens map directly to their extended kana.
         for (token, kana) in [
-            ("si", "し"),
-            ("ti", "ち"),
-            ("tu", "つ"),
-            ("hu", "ふ"),
-            ("zi", "じ"),
+            ("si", "すぃ"),
+            ("ti", "てぃ"),
+            ("di", "でぃ"),
+            ("tu", "てぅ"),
+            ("du", "でぅ"),
+            ("zi", "ずぃ"),
             ("sya", "しゃ"),
             ("tya", "ちゃ"),
             ("zya", "じゃ"),
             ("thi", "てぃ"),
             ("dhi", "でぃ"),
+            ("wha", "うぁ"),
+            ("oha", "おぁ"),
+            ("swa", "すぁ"),
+            ("swe", "すぇ"),
+            ("zwa", "ずぁ"),
+            ("tsyo", "つょ"),
+            ("dzi", "づぃ"),
+            ("dzu", "づ"),
+            ("nwa", "ぬぁ"),
+            ("bwa", "ぶぁ"),
+            ("pwa", "ぷぁ"),
+            ("mwa", "むぁ"),
+            ("rwa", "るぁ"),
+            ("aa", "あぁ"),
+            ("ei", "えぃ"),
+            ("ou", "おぅ"),
         ] {
             let m = parse_mora(token)
                 .unwrap_or_else(|| panic!("{} should parse", token));
             assert_eq!(m.kana, kana, "{} kana", token);
-            assert_eq!(m.kunrei(), token, "{} Kunrei round-trip", token);
+            let back = parse_mora(kana)
+                .unwrap_or_else(|| panic!("{} should parse", kana));
+            assert_eq!(back.kana, kana, "{} kana round-trip", token);
+            // Alternate spellings (`sya`, `thi`, ...) may canonicalise to a
+            // different romaji (`sha`, `ti`), but the canonical spelling must
+            // parse back to the same kana.
+            let again = parse_mora(&back.romaji)
+                .unwrap_or_else(|| panic!("{} should parse", back.romaji));
+            assert_eq!(again.kana, kana, "{} romaji round-trip", kana);
         }
         assert_eq!(vowel_text("e", Script::Katakana), "エ");
         assert_eq!(vowel_text("o", Script::Kunrei), "o");

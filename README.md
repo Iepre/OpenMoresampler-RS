@@ -22,7 +22,10 @@ guaranteed to match Moresampler 0.8.4 exactly.
 ## Features
 
 - Native 64-bit Rust resampler (`rust-resampler/`), no external crate
-  dependencies, built with LTO.
+  dependencies, built with LTO. Each sample's YIN F0 analysis is cached in a
+  compact `.rsr` sidecar next to the WAV (validated by size/mtime/settings,
+  atomic writes, skipped with `_f`), making repeat renders several times
+  faster with byte-identical output.
 - Full Moresampler flag support: `g t Y e b A P u Mt Mb Md Mm Ms ME Mo Mr MC
   MG MD _m Me _f _o _s Mp M<n>` plus OpenUtau expression flags `B`
   (breathiness) and `H` (low-pass).
@@ -46,11 +49,17 @@ guaranteed to match Moresampler 0.8.4 exactly.
   `a`, `- k`, `a -`, ...) are generated from romaji, hiragana or katakana
   filenames and `index.csv` aliases, with hiragana/katakana/romaji/Kunrei and
   combined naming modes (`--format`, `--naming`). Every sound gets aliases in
-  each chosen script (e.g. `ka`, `か`, `カ` for choice 5); the mora table
-  covers standard and extended sounds (`ヴぁ`, `ふぁ`, `てぃ`, `とぅ`, `つぉ`,
-  `くぁ`, `ゐ`, `ゑ`, ...) and converts between hiragana, katakana, Hepburn
-  and Kunrei-shiki romaji (`si`, `ti`, `tu`, `hu`, `sya`, `tya`, ...), with
-  legacy `--format 1/2/3` = hiragana/romaji/english. Continuous multi-mora
+  each chosen script (e.g. `ka`, `か`, `カ` for choice 5); the 260-entry mora
+  table covers standard and extended sounds (`ヴぁ`, `ふぁ`, `てぃ`, `とぅ`,
+  `つぉ`, `くぁ`, `うぁ`, `すぁ`, `ずぁ`, `つょ`, `づぁ`, `ぬぁ`, `ぶぁ`,
+  `ぷぁ`, `むぁ`, `るぁ`, `あぁ`, `おぁ`, `ゐ`, `ゑ`, ...) and converts
+  between hiragana, katakana, Hepburn romaji (`ti`→`てぃ`, `di`→`でぃ`,
+  `tu`→`てぅ`, `si`→`すぃ`, `dzu`→`づ`) and explicit Kunrei-shiki
+  (`--format kunrei`: `si`, `ti`, `tu`, `hu`, `sya`, `tya`, ...), with
+  legacy `--format 1/2/3` = hiragana/romaji/english. Breath/inhale samples
+  (`息`, `吸`, `br`, `brN`, `breath`) keep a single cleaned alias without
+  VCV/CVVC expansion; vowel+息 end-breaths render as `あ息`/`a息`/`ア息`.
+  Continuous multi-mora
   recordings separated by `-`, `_` or `/` (for example
   `ka-ki-ku-ke-ko-ka-N-ka.wav`, `a_a_i_a_u.wav`, `ka/ki/ku.wav`) and **pure
   kana names without separators** (`かきくけこ.wav`, `_かきくけこ.wav`,
@@ -147,7 +156,7 @@ Choose the oto.ini type to render:
 Select 1/2/3 [3 = CVVC]:
 
 Choose how generated aliases are named:
-  1) Romaji        - ka, shi, ... (Kunrei spelling si, ti, tu, ... is kept for Kunrei banks)
+  1) Romaji        - ka, shi, ... (ti = てぃ, di = でぃ, ...)
   2) Hiragana      - か, し, ...
   3) Katakana      - カ, シ, ...
   4) RMJ+HRNG      - Romaji + Hiragana: both names for every sound (ka, か)
@@ -210,10 +219,10 @@ moresampler-rs.exe --selftest
 | `rust-resampler/src/flags.rs` | Flag table (Moresampler flags, OpenUtau `B`/`H`, meta flags) |
 | `rust-resampler/src/config.rs` | `moreconfig.txt` loader |
 | `rust-resampler/src/audio.rs` | WAV/AIFF I/O and sinc sample-rate conversion |
-| `rust-resampler/src/dsp.rs` | YIN F0 analysis, time mapping, TD-PSOLA, normalisation |
+| `rust-resampler/src/dsp.rs` | YIN F0 analysis + clarity, `.rsr` analysis cache, time mapping, TD-PSOLA, normalisation |
 | `rust-resampler/src/effects.rs` | FFT/STFT filter effects, breath/growl/distortion, low-pass |
 | `rust-resampler/src/otogen.rs` | Native Rust otogen: CV/VCV/CVVC, naming, encoding and effort prompts, bank-type/script auto-detection, continuous multi-mora rendering, recursive WAV scan, `index.csv`, timing analysis, output encoding, backup, drag-and-drop message box |
-| `rust-resampler/src/otogen_mora.rs` | Japanese mora table: kana/romaji conversion, CVVC/VCV token parsing, and `-`/`_`/`/` + pure-kana mora-sequence parsing |
+| `rust-resampler/src/otogen_mora.rs` | 260-entry Japanese mora table (incl. extended glide rows): kana/romaji conversion, CVVC/VCV token parsing, and `-`/`_`/`/` + pure-kana mora-sequence parsing |
 | `rust-resampler/src/cp932.rs` | Built-in Shift_JIS / Windows-31J (CP932) codec for `oto.ini` encode/decode |
 | `rust-resampler/README.md` | Full English documentation |
 | `rust-resampler/moreconfig.txt` | Sample configuration file (all lines commented = defaults) |
@@ -226,7 +235,10 @@ There is no C source tree or C build in this repository or release.
 - The Rust engine is not a bit-for-bit clone of the LMIX engine; it matches
   pitch curves and perceived sound rather than individual samples.
 - The Rust resampler does not read or write `.llsm` / `.llsm.tmp` / `desc.mrq`
-  caches; it always analyzes the WAV input.
+  caches. Instead it writes its own compact `RSR1` `.rsr` F0 analysis cache
+  next to each input WAV (validated by sample rate, hop, F0 range, source
+  length and mtime; stale/corrupt files are rebuilt; read-only folders are
+  handled gracefully; `_f` disables cache reads and writes).
 - Wavtool and LLSM data-pack synthesis require an optional separately supplied
   companion C core (`moresampler-c.exe`) and return an error if it is not
   available. Resampler, otogen, and diagnostics are fully native Rust.

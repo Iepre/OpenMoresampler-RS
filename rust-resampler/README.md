@@ -65,7 +65,7 @@ folder as the only argument), or call it from the command line:
   Select 1/2/3 [3 = CVVC]:
 
   Choose how generated aliases are named:
-    1) Romaji        - ka, shi, ... (Kunrei spelling si, ti, tu, ... is kept for Kunrei banks)
+    1) Romaji        - ka, shi, ... (ti = てぃ, di = でぃ, ...)
     2) Hiragana      - か, し, ...
     3) Katakana      - カ, シ, ...
     4) RMJ+HRNG      - Romaji + Hiragana: both names for every sound (ka, か)
@@ -116,9 +116,9 @@ folder as the only argument), or call it from the command line:
   - single-mora recordings suggest **CV**.
 - **Alias naming choices** (`1`..`5` at the prompt, `--naming N`, or
   `--format`):
-  - `1` **Romaji** (`--format romaji`) — `ka`, `shi`, `a`, ...; banks whose
-    existing aliases already use Kunrei-shiki spelling (`si`, `ti`, `tu`,
-    `hu`, `sya`, `tya`, ...) keep Kunrei spelling automatically.
+  - `1` **Romaji** (`--format romaji`) — Hepburn `ka`, `shi`, `a`, ... plus
+    extended-row spellings from the mora table (`ti`→`てぃ`, `di`→`でぃ`,
+    `tu`→`てぅ`, `si`→`すぃ`, `zi`→`ずぃ`, `du`→`でぅ`, `dzu`→`づ`).
   - `2` **Hiragana** (`--format hiragana`) — `か`, `し`, `あ`, ...
   - `3` **Katakana** (`--format katakana`) — `カ`, `シ`, `ア`, ...
   - `4` **RMJ+HRNG** (`--format romaji_hiragana` / `rmj_hrng`) — both the
@@ -212,24 +212,37 @@ folder as the only argument), or call it from the command line:
   explicitly. Transition/boundary aliases (`a k`, `- k`, `a n`, `n k`, `a -`)
   remain romaji phonemes in every style.
 - **Japanese mora conversion**: romanized, hiragana, and katakana names and
-  aliases are converted using an embedded mora table (212 entries covering all
+  aliases are converted using an embedded mora table (260 entries covering all
   standard and extended sounds: gojuon, voiced/semi-voiced, yoon, small kana
   combinations, `ヴ`/`ゔぁ ゔぃ ゔぇ ゔぉ`, `ふぁ ふぃ ふぇ ふぉ ふゃ ふゅ ふょ`,
   `てぃ でぃ とぅ どぅ てゃ てゅ てょ でゃ でゅ でょ`, `つぁ つぃ つぇ つぉ`,
   `うぃ うぇ うぉ うぅ`, `くぁ くぃ くぇ くぉ ぐぁ ぐぃ ぐぇ ぐぉ`, `ゐ ゑ`,
-  `を`, `ん`, ...). Every hiragana entry round-trips through its Katakana form
-  (`か`↔`カ`, `ゔ`↔`ヴ`, `を`↔`ヲ`, `ん`↔`ン`) and through Hepburn/Kunrei
-  romaji. Kunrei spellings used by UTAU voicebanks (`si`→し, `ti`→ち,
-  `tu`→つ, `fu`→ふ, `hu`→ふ, `zi`→じ, `di`→ぢ, `du`→づ, `wo`→を) and
-  Hepburn yoon (`ja`→じゃ, `ju`→じゅ, `je`→じぇ, `jo`→じょ) are accepted,
-  and Kunrei output covers `し`→`si`, `ち`→`ti`, `つ`→`tu`, `ふ`→`hu`,
+  `を`, `ん`, plus the extended glide rows `うぁ うぃ うぅ うぇ うぉ`
+  (`wha/whi/whu/whe/who`), `すぁ すぅ すぇ すぉ` (`swa/swu/swe/swo`),
+  `ずぁ ずぅ ずぇ ずぉ` (`zwa/zwu/zwe/zwo`), `つょ` (`tsyo`),
+  `づぁ づぃ づ づぇ づぉ` (`dza/dzi/dzu/dze/dzo`), `ぬぁ…` (`nwa…`),
+  `ぶぁ…` (`bwa…`), `ぷぁ…` (`pwa…`), `むぁ…` (`mwa…`), `るぁ…` (`rwa…`),
+  `あぁ えぃ おぅ` (`aa/ei/ou`) and `おぁ` (`oha`)). Every hiragana entry
+  round-trips through its Katakana form (`か`↔`カ`, `ゔ`↔`ヴ`, `を`↔`ヲ`,
+  `ん`↔`ン`) and through romaji. The table is authoritative for romaji
+  spellings: `ti`→`てぃ`, `di`→`でぃ`, `tu`→`てぅ`, `si`→`すぃ`, `zi`→`ずぃ`,
+  `du`→`でぅ`, `dzu`→`づ`, plus `fu`→`ふ`, `wo`→`を` and Hepburn yoon
+  (`ja`→`じゃ`, `ju`→`じゅ`, `je`→`じぇ`, `jo`→`じょ`); there is no automatic
+  Kunrei-bank detection. Kana→romaji defaults to Hepburn (`し`→shi, `ち`→chi,
+  `つ`→tsu, `ふ`→fu, `じゃ`→ja, `じゅ`→ju, `じぇ`→je, `じょ`→jo, `づ`→dzu).
+  `--format kunrei` (alias `koon`) remains available for banks that want
+  Kunrei-shiki aliases explicitly: `し`→`si`, `ち`→`ti`, `つ`→`tu`, `ふ`→`hu`,
   `じ`→`zi`, `しゃ`→`sya`, `ちゃ`→`tya`, `じゃ`→`zya`, `てぃ`→`thi`,
-  `でぃ`→`dhi`, `うぉ`→`uo`, `いぇ`→`ye`. Kana→romaji defaults to Hepburn
-  (`し`→shi, `ち`→chi, `つ`→tsu, `ふ`→fu, `じゃ`→ja, `じゅ`→ju, `じぇ`→je,
-  `じょ`→jo). Single-script `--format` values convert single-token aliases;
-  combined naming modes emit all selected scripts; multi-token index aliases
-  such as `k a` are kept verbatim in CV mode. Unknown or non-Japanese aliases
-  fall back to the base alias only.
+  `でぃ`→`dhi`, `うぉ`→`uo`, `いぇ`→`ye`. Single-script `--format` values
+  convert single-token aliases; combined naming modes emit all selected
+  scripts; multi-token index aliases such as `k a` are kept verbatim in CV
+  mode. Unknown or non-Japanese aliases fall back to the base alias only.
+- **Breath / inhale aliases**: recordings whose stem contains `息`/`吸` or
+  matches `br`, `br1`..`brN`, `br V` or `breath` (e.g. `_息1.wav`, `br2.wav`,
+  `吸う.wav`) produce a single cleaned base alias with leading `_`/`-`
+  stripped and no VCV/CVVC expansion. Vowel+息 end-breath recordings
+  (`あ息.wav`, `a息.wav`, `ア息.wav`) render one alias per selected script
+  (`あ息`, `a息`, `ア息`), preserving the vowel and the `息` suffix.
 - **Recursive WAV discovery**: walks the target folder and its subfolders for
   `.wav` files (case-insensitive extension). Hidden folders, symlinks,
   `__MACOSX`, and all unrelated files (`.txt`, `.jpg`, `.zip`, existing
@@ -424,7 +437,7 @@ the `meta-flag-<n>` table from `moreconfig.txt` using the `set_flags` scaling.
 | `MG` | Growl: cycle-synchronous OLA with pseudo-random gain pulses and mild pitch jitter (port of `lmix_ola_band`) |
 | `MD` | Distortion: alternating cycle gain OLA on the low band and the high-band residual |
 | `_m` | Override initial pitch modulation; an explicit modulation argument wins |
-| `_f` | Recognised for compatibility with the original `skip_llsm` flag |
+| `_f` | Bypass the `.rsr` analysis cache completely (no read, no write); no audio change (compatible with the original `skip_llsm` flag) |
 | `_o` | Recognised for compatibility; no audible change |
 | `_s` | Source pitch scale (`_s1.2` = source pitch ×1.2) |
 | `Mp` | Add small noise proportional to the percentage for subtle roughness |
@@ -457,7 +470,18 @@ comments:
 
 1. **Analysis**: YIN over ~32 ms frames, hop = `hop_from_fs(fs)` (256 samples
    at 44.1 kHz), F0 range 80–800 Hz; voiced F0 is smoothed with a ~50 ms moving
-   average and filled across unvoiced gaps.
+   average and filled across unvoiced gaps, and per-frame periodicity clarity
+   (YIN difference minimum, `[0, 1]`) is stored as analysis metadata.
+   **`.rsr` cache**: on a cache hit (`<input>.rsr`, `RSR1` header) the YIN
+   pass is skipped; the header validates magic, version, sample rate, hop,
+   F0 min/max, source file length and mtime, frame count and exact payload
+   size, and payload values must be finite and in range. On a miss the
+   analysis is written atomically via a unique hidden
+   `.<stem>.<pid>.<seq>.rsr.tmp` file + rename; write/rename failures on
+   read-only folders are ignored and rendering continues. `_f` disables both
+   reads and writes. Stored fields: F0, smoothed F0 and clarity per frame
+   (12 bytes/frame, e.g. 15,292 B for a 9-mora CV sample and 7,024 B for a
+   5-mora yoon sample at 44.1 kHz).
 2. **Time mapping** (`dsp::TimeMap`): models `lmix_modify_data`:
    `stretch = 2^(1 - 0.01*velocity) * fixed_length`,
    `left = offset + fixed_length`, `right = total_dur - stretch_end`,
@@ -482,7 +506,7 @@ comments:
 7. **Post-normalisation effects** (`effects::apply_post_effects`): harmonic
    attenuation for `Mb`/`MC`, `B` breath noise, `H` low-pass, `Ms` level lift,
    `MG` growl / `MD` distortion OLA (`ola_band`, `lowpass_1500_fir`), 35 Hz DC
-   blocker + mean removal, 1 ms fade-in / 5 ms fade-out; the tail stays silent.
+   blocker + mean removal, 2 ms fade-in / 5 ms fade-out; the tail stays silent.
 8. Output length: `floor(length*fs/hop)*hop + 4*hop` samples (`hop = 256` at
    44.1 kHz); active audio ends at `(nfrm_out-1)*hop + 120`, and the remainder
    is silent (matching Moresampler).
@@ -492,7 +516,7 @@ comments:
 ```powershell
 # Rust (requires Rust MSVC; tested with Rust 1.100.1)
 cd rust-resampler
-cargo test            # 57 unit tests (parser, FFT, flags, OLA, otogen, effort/learner, CP932 codec, kana sequences, mora/naming tables, ...)
+cargo test            # 62 unit tests (parser, FFT, flags, OLA, .rsr cache, otogen, effort/learner, CP932 codec, kana sequences, mora/naming tables, extended rows, breath aliases, ...)
 cargo build --release # target\release\moresampler-rs.exe
 .\target\release\moresampler-rs.exe --selftest
 ```
@@ -506,16 +530,16 @@ included, and there is no C source or CMake build here.
 | File | Contents |
 |---|---|
 | `src/main.rs` | Thin CLI dispatcher: mode routing, C core delegation (`delegate_to_core`), `--help/--version/--selftest`; otogen entry points are `#[cold]` so the resampler hot path stays separate |
-| `src/resampler.rs` | Resampler pipeline, WAV output, `nul` mode, `--selftest`; never references otogen or scans voicebanks/corpus |
+| `src/resampler.rs` | Resampler pipeline, `.rsr` cache load/save (validated by source length/mtime and settings, bypassed by `_f`), WAV output, `nul` mode, `--selftest`; never references otogen or scans voicebanks/corpus |
 | `src/args.rs` | UTAU-style argument parsing, note names (C4, Db4, A#3, F#1...), Hz pitch, pitch-bend decoding (`#n#`, `A+`, `B/`, `-`...) |
 | `src/flags.rs` | Flag table compatible with `flag.c` (g, t, Y, e, b, A, P, u, Mt, Mb, Md, Mm, Ms, ME, Mo, Mr, MC, MG, MD, _m, Me, _f, _o, _s, Mp) + OpenUtau `B`/`H` + meta flags `M<n>` |
 | `src/config.rs` | Loads `moreconfig.txt` next to the executable (global) and in the voicebank directory |
 | `src/otogen.rs` | Native Rust otogen: CV/VCV/CVVC, naming, encoding and effort prompts, recursive WAV scan, `index.csv` parsing, timing analysis, effort levels (`low`/`default`/`high`/`custom`), multi-pass rendering and scoring, output encoding (UTF-8/Shift_JIS/auto), backup, drag-and-drop message box |
 | `src/otogen_learn.rs` | Read-only OpenUtau `Singers` corpus learner: recursive `oto.ini` reader (UTF-8/UTF-16/CP932), alias classification, per-bank medians, dedupe, aggregate timing priors |
-| `src/otogen_mora.rs` | Japanese mora table and helpers: hiragana/katakana/romaji/Kunrei conversion, VCV/CVVC token parsing, separator and pure-kana mora sequence splitting |
+| `src/otogen_mora.rs` | 260-entry Japanese mora table and helpers: hiragana/katakana/romaji/Kunrei conversion, extended glide rows, VCV/CVVC token parsing, separator and pure-kana mora sequence splitting |
 | `src/cp932.rs` | Zero-dependency Shift_JIS / Windows-31J (CP932) codec: strict encode/decode with a full generated lookup table (half-width katakana, NEC/IBM extensions) |
 | `src/audio.rs` | WAV/AIFF reading and writing, cubic interpolation, sinc resampling |
-| `src/dsp.rs` | YIN F0 analysis (classic + improved cleanup), time mapping, TD-PSOLA with per-segment polarity lock and sub-sample pitch marks, formant/gender warp, confidence-gated gain/normalisation |
+| `src/dsp.rs` | YIN F0 analysis (classic + improved cleanup) with periodicity clarity, `.rsr` cache reader/writer (atomic save), time mapping, TD-PSOLA with per-segment polarity lock and sub-sample pitch marks, formant/gender warp, confidence-gated gain/normalisation |
 | `src/effects.rs` | FFT/STFT, biquads, flag effects (`Mt`, `Mo`, `Mr`, `ME`, `Mm`, `Mb`, `MC`, `Md`, `b`, `A`, `Ms`, `MG`, `MD`, `B`, `H`), OLA growl/distortion |
 
 ## Comparison results
@@ -624,7 +648,36 @@ included, and there is no C source or CMake build here.
   (peaks near clipping, 4000–8600 sample discontinuities) now render at
   consistent level (gain CV 2.44 → 0.70 in the quiet-source group, no
   clipping, no NaN).
-- **Tests**: `cargo test` 57/57 pass; `--selftest` passes; the 33-flag probe
+- **Resampler analysis cache (v1.3)**: `.rsr` cache-hit renders are
+  byte-identical to uncached renders and do not rewrite the cache file;
+  corrupt files, mtime-stale files and unwritable cache paths (replaced by a
+  directory) are handled gracefully with identical audio output; `_f` skips
+  reading and writing the cache. A concurrency unit test runs 4 threads ×
+  8 saves and confirms a valid cache with no leftover temp files. Warm render
+  medians (real OpenUtau call, A4, `g0B0H0P86`, release build): 9-mora CV
+  sample 369.0 → 102.9 ms (min 324.1 → 55.1 ms), 5-mora yoon sample
+  275.9 → 67.2 ms (min 242.1 → 56.3 ms); both outputs hash identically to
+  v1.2. Output audio is byte-identical to v1.2 on all 16 benchmarked real
+  OpenUtau calls (envelope correlation 1.0000 vs v1.2); compared with the C
+  reference the metrics are unchanged (envelope correlation 0.974, envelope
+  std 1.721 dB, band error 2.204 dB, RMS error 2.629 dB). A clarity-aware
+  raw-grain synthesis blend was evaluated and reverted (it lowered envelope
+  correlation against the C reference to 0.960); synthesis remains the v1.2
+  TD-PSOLA path and clarity is stored only as analysis metadata.
+- **Otogen coverage and breath aliases (v1.3)**: the mora table grew from
+  212 to 260 entries; a read-only scan over 22 OpenUtau `Singers` banks
+  (15,905 oto entries) reports zero missing kana. Extended-row probes map
+  `すぁ`→`swa`, `ずぁ`→`zwa`, `つょ`→`tsyo`, `づぃ`→`dzi`, `てぃ`→`ti`,
+  `でぃ`→`di`, `とぅ`→`twu`, `どぅ`→`dwu`, `ぬぃ`→`nwi`, `ぶぉ`→`bwo`,
+  `むぇ`→`mwe`, `るぁ`→`rwa`; `ti/di` resolve to `てぃ/でぃ` and `dzu` to
+  `づ`; Kunrei-bank auto-detection is removed (`--format kunrei` still emits
+  Kunrei-shiki when chosen). Breath probes keep `吸う`, clean `_息1.wav` to
+  `息1`, render `a息`/`あ息`/`ア息` per script and skip VCV/CVVC expansion.
+  Regression on a real bank copy passes `--yes` CV/UTF-8, `--passes 4`,
+  `--type auto` VCV prompt and rewrite backup (`.bak`); `--effort low`
+  remains byte-identical to classic output (SHA-256 prefix
+  `373ed44d738de340`).
+- **Tests**: `cargo test` 62/62 pass; `--selftest` passes; the 33-flag probe
   against the C core reports 31/31 flag cases OK; native otogen end-to-end
   checks cover CV/VCV/CVVC rendering, multi-mora sequence parsing/timing
   (separator and pure-kana forms), bank-type and script auto-detection,
@@ -646,12 +699,13 @@ included, and there is no C source or CMake build here.
 - `Md` only changes output when the source has an unvoiced component
   (consonants/noise); for a purely voiced vowel it is nearly a no-op, as in the
   C core.
-- `Y`, `u`, `_o`, and `_f` are recognised as valid flags but do not change the
-  audio.
-- The Rust resampler does not write `.llsm.tmp` / `.llsm` / `desc.mrq` caches
-  and does not read existing caches (it always analyzes the WAV input).
-  Wavtool still works with the Rust resampler (analyzing the WAV directly,
-  slower than reading a pack).
+- `Y`, `u`, `_o`, and `_f` do not change the audio; `_f` only bypasses the
+  `.rsr` analysis cache (no read, no write).
+- The Rust resampler does not read or write `.llsm.tmp` / `.llsm` / `desc.mrq`
+  caches. It keeps its own `RSR1` `.rsr` sidecar next to each input WAV
+  (F0 analysis only; not an LLSM spectral data pack). Wavtool still works
+  with the Rust resampler (analyzing the WAV directly, slower than reading a
+  pack).
 - The `nul` resampler mode writes no file (analysis only).
 - Native Rust otogen is a lightweight analyzer (RMS envelope + YIN voiced
   onset) and expands Japanese mora aliases from filename stems / `index.csv`.

@@ -1017,7 +1017,10 @@ pub fn apply_post_effects(res: &mut SynthResult, flags: &Flags) {
 
     // Short raised-cosine fades to avoid clicks at note joins. The tail fade
     // ends at `active_len`; the remainder of the buffer stays silent,
-    // mirroring OpenMoresampler's trailing padding.
+    // mirroring OpenMoresampler's trailing padding. Keep these short: the
+    // wavtool overlaps note tails when joining notes, so a longer tail fade
+    // would carve an audible level dip into the joined vowel, and a longer
+    // head fade would soften plosive attacks.
     let fade_in = ((fs as usize * 2) / 1000).max(1); // ~2 ms
     let fade_out = ((fs as usize * 5) / 1000).max(1); // ~5 ms
     let fi = fade_in.min(n);
