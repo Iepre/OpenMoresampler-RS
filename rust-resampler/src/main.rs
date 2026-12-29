@@ -12,7 +12,8 @@
 //! `main` is only a tiny mode dispatcher. The resampler DSP path lives in
 //! `resampler` (with `args`, `audio`, `config`, `dsp`, `effects`, `flags`) and
 //! never references or initializes any otogen code or corpus state. otogen is
-//! kept in its own cold modules (`otogen`, `otogen_mora`, `otogen_learn`) so
+//! kept in its own cold modules (`otogen`, `otogen_mora`, `otogen_english`,
+//! `otogen_learn`) so
 //! adding features there cannot slow down ordinary resampler calls.
 
 mod args;
@@ -23,6 +24,7 @@ mod dsp;
 mod effects;
 mod flags;
 mod otogen;
+mod otogen_english;
 mod otogen_learn;
 mod otogen_mora;
 mod resampler;

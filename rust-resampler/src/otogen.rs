@@ -5,11 +5,11 @@
 //! folder recursively for `.wav` files, reads `index.csv` when present, and
 //! silently skips unrelated or unreadable files.
 //!
-//! Otogen auto-detects the likely bank type (CV / VCV / CVVC) and alias script
-//! from the WAV names, `index.csv`, existing `oto.ini` and folder name, shows
-//! that suggestion, and always asks the user to choose CV, VCV or CVVC before
-//! rendering. The timing analysis is self-contained (RMS envelope + YIN voiced
-//! onset from the core DSP) so no companion C core is required.
+//! Otogen auto-detects the likely bank type (CV / VCV / CVVC / C+V English)
+//! and alias script from the WAV names, `index.csv`, existing `oto.ini` and
+//! folder name, shows that suggestion, and always asks the user to choose the
+//! type before rendering. The timing analysis is self-contained (RMS envelope
+//! + YIN voiced onset from the core DSP) so no companion C core is required.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use crate::audio::read_audio;
+use crate::otogen_english::{CvKind, CvSlot};
 use crate::otogen_learn::{self, CorpusPriors, PriorCat};
 use crate::otogen_mora::{
     parse_mora, parse_mora_sequence, parse_vcv_alias, vowel_text, Mora, Script, VcvAlias, VOWELS,
@@ -34,10 +35,10 @@ Usage:
 
 Drag-and-drop:
   Drop a folder containing .wav files (and optionally index.csv) onto
-  moresampler-rs.exe. When asked, choose CV, VCV or CVVC and otogen renders
-  the oto.ini for that voicebank type. The folder is scanned recursively,
-  unrelated files are ignored, and an existing oto.ini is backed up to
-  oto.ini.bak first.
+  moresampler-rs.exe. When asked, choose CV, VCV, CVVC or C+V English and
+  otogen renders the oto.ini for that voicebank type. The folder is scanned
+  recursively, unrelated files are ignored, and an existing oto.ini is
+  backed up to oto.ini.bak first.
 
 Oto types:
   CV    one alias per sample from index.csv / filename stems (e.g. ka, a);
@@ -48,6 +49,17 @@ Oto types:
         being expanded)
   CVVC  CVVC alias set: \"k a\", \"ka\", \"a\", \"- k\", \"a -\", ...;
         multi-mora recordings also get VC/VV transitions and \"- k\" / \"a -\"
+  C+V   C+V English (ARPAbet) banks used by the OpenUtau \"EN C+V\"
+        phonemizer. Recordings are recognized by shape: consonant takes
+        (b-ax-b, extended b_ax_b_sil_b_iy_b), vowels (aa, eh, a e i o u,
+        air, ...), diphthongs (ay, ow, ea, ...), blends (aa-r, ae-n,
+        ae-ng, ...) and breath (br). Aliases are the exact lookup shapes
+        \"- C\" / \"C\" / \"C -\", \"_C\" for continuous consonants,
+        \"- V\" / \"V\" / \"V -\", diphthong tails \"ay-\", blends \"aa r\"
+        and compact vowels (\"ar\", \"ir\", \"aen\", \"aem\", ...).
+        Timing is deterministic (single pass, no corpus learning), so
+        the naming and effort questions are skipped; only the encoding is
+        asked. Duplicate aliases are dropped, never renamed.
   Multi-mora recordings separated by \"-\", \"_\" or \"/\" (for example
   ka-ki-ku-ke-ko-ka-N-ka.wav, a_a_i_a_u.wav, ka/ki/ku.wav) are split into
   moras and segmented across the audio. Pure kana names are also split
@@ -56,18 +68,23 @@ Oto types:
   Leading separators before a single mora (_ka, -ka, _か) are treated as
   dedicated VCV entries.
   Interactive mode always shows the auto-detected bank type and script
-  suggestion, then asks CV / VCV / CVVC, how aliases should be named, the
-  output encoding (UTF-8 / Shift_JIS / Auto) and the effort level (Low /
-  Default / High / Custom, with 1-64 render passes for Custom) before
-  rendering. Use --type (or the compatible --vcv / --cvvc flags), --format /
-  --naming, --encoding and --effort / --passes to skip the questions; --yes
-  uses CV, auto encoding and Default effort. Enter accepts the suggestion;
-  q cancels (exit code 0) and closing stdin (EOF) cancels with an error
-  (exit code 1) in both cases without changing oto.ini.
+  suggestion, then asks CV / VCV / CVVC / C+V English, how aliases should be
+  named (Japanese banks), the output encoding (UTF-8 / Shift_JIS / Auto) and
+  the effort level (Low / Default / High / Custom, with 1-64 render passes
+  for Custom; Japanese banks) before rendering. Use --type (or the compatible
+  --vcv / --cvvc flags), --format / --naming, --encoding and --effort /
+  --passes to skip the questions; --yes uses CV, auto encoding and Default
+  effort, except that an auto-detected C+V English bank keeps C+V English.
+  Enter accepts the suggestion; q cancels (exit code 0) and closing stdin
+  (EOF) cancels with an error (exit code 1) in both cases without changing
+  oto.ini.
 
 Options:
-  --type cv|vcv|cvvc|auto   render CV, VCV or CVVC oto.ini without asking;
-                            auto detects the bank type and still asks
+  --type cv|vcv|cvvc|c+v|auto
+                            render CV, VCV, CVVC or C+V English oto.ini
+                            without asking; c+v is also accepted as cpv,
+                            cv+, cveng, cven, english-cv or 4; auto detects
+                            the bank type and still asks
   --format auto|romaji|hiragana|katakana|kunrei|english|1|2|3|
            romaji_hiragana|romaji_hiragana_katakana|all
                             alias naming and default VCV/CVVC style; auto
@@ -125,7 +142,9 @@ Options:
   --suffix TEXT             suffix appended to every generated alias
   --effort low|default|high|custom
                             otogen effort level (default: default; asked
-                            interactively when omitted)
+                            interactively when omitted; not used for C+V
+                            English, which is always a single deterministic
+                            pass)
                             low     single base pass; identical to the classic
                                     deterministic timing (no corpus learning)
                             default 3 render passes + extra audio features
@@ -292,6 +311,9 @@ pub enum OtoType {
     Vcv,
     Cvvc,
     VcvCvvc,
+    /// C+V English (ARPAbet) bank: one alias per phoneme with
+    /// `- C` / `C` / `C -` and `- V` / `V` / `V -` shapes.
+    CvEnglish,
 }
 
 impl OtoType {
@@ -301,6 +323,7 @@ impl OtoType {
             OtoType::Vcv => "VCV",
             OtoType::Cvvc => "CVVC",
             OtoType::VcvCvvc => "VCV+CVVC",
+            OtoType::CvEnglish => "C+V English",
         }
     }
 }
@@ -677,8 +700,10 @@ fn parse_type_choice(a: &str) -> Result<OtoType, String> {
         "cv" | "1" => Ok(OtoType::Cv),
         "vcv" | "2" => Ok(OtoType::Vcv),
         "cvvc" | "3" => Ok(OtoType::Cvvc),
+        "c+v" | "cpv" | "cv+" | "cveng" | "cven" | "cv-english" | "c+v-english" | "english-cv"
+        | "4" => Ok(OtoType::CvEnglish),
         _ => Err(format!(
-            "invalid oto type '{}' (expected cv, vcv, cvvc or auto)",
+            "invalid oto type '{}' (expected cv, vcv, cvvc, c+v or auto)",
             a
         )),
     }
@@ -2438,6 +2463,29 @@ fn detect_bank_type(opts: &Options) -> (OtoType, String) {
             .any(|p| p == needle)
     };
 
+    // C+V English (ARPAbet) banks: consonant takes (`b-ax-b`), vowel
+    // recordings (`aa`), diphthongs and V-C blends. Strong markers must
+    // dominate so Japanese banks (including romaji CV) are never mistaken
+    // for C+V English. Folder hints accept `English`, `CPV` and a literal
+    // `C+V` (which the token splitter above cannot see because of `+`).
+    {
+        let stems: Vec<&str> = candidates.iter().map(|c| c.alias_raw.trim()).collect();
+        let score = crate::otogen_english::cv_english_bank_score(&stems);
+        let has_cpv_hint = has_path("cpv") || path_lower.contains("c+v");
+        let is_english_bank = (score.strong >= 6 && score.strong * 4 >= score.total)
+            || (score.strong >= 3 && score.strong * 2 >= score.total && has_path("english"))
+            || (score.matched >= 6 && score.strong >= 2 && has_cpv_hint);
+        if is_english_bank {
+            return (
+                OtoType::CvEnglish,
+                format!(
+                    "ARPAbet recordings detected: {} of {} stems match, {} strong markers",
+                    score.matched, score.total, score.strong
+                ),
+            );
+        }
+    }
+
     if oto_cvvc > 0 && oto_cvvc >= oto_vcv / 2 {
         return (
             OtoType::Cvvc,
@@ -2504,6 +2552,9 @@ fn kind_flags(kind: OtoType) -> (bool, bool) {
         OtoType::Vcv => (true, false),
         OtoType::Cvvc => (false, true),
         OtoType::VcvCvvc => (true, true),
+        // C+V English banks use their own ARPAbet alias plan, never the
+        // Japanese VCV/CVVC expansion.
+        OtoType::CvEnglish => (false, false),
     }
 }
 
@@ -3395,7 +3446,329 @@ struct RenderCtx<'a> {
 
 /// Build the full alias/timing set for one render pass. The base parameters
 /// reproduce the classic v1.1 output exactly.
+/// Audio regions of a C+V English recording. Extended takes
+/// (`C-V-C sil C-V-C`) hold two halves separated by a long silence; plain
+/// recordings have a single take covering the whole active region.
+struct CvTakeRegions {
+    take1: (f64, f64),
+    take2: Option<(f64, f64)>,
+}
+
+/// Split the active region at the longest internal silence (>= 120 ms
+/// below 12% of the peak RMS). Plosive closures inside a take are shorter
+/// and louder, so they never split a take.
+fn cv_take_regions(f: &AudioFeatures) -> CvTakeRegions {
+    let active = (f.active_start_ms, f.active_end_ms);
+    if f.silent || f.rms.is_empty() || f.frame_ms <= 0.0 || f.peak_rms <= 0.0 {
+        return CvTakeRegions {
+            take1: (0.0, f.duration_ms),
+            take2: None,
+        };
+    }
+    let n = f.rms.len();
+    let thr = f.peak_rms * 0.12;
+    let s_idx = ((f.active_start_ms / f.frame_ms).floor() as usize).min(n - 1);
+    let e_idx = ((f.active_end_ms / f.frame_ms).ceil() as usize).min(n);
+    let min_gap = ((120.0 / f.frame_ms).ceil() as usize).max(3);
+    let mut best: Option<(usize, usize)> = None;
+    let mut run_start: Option<usize> = None;
+    for i in s_idx..e_idx {
+        if f.rms[i] < thr {
+            if run_start.is_none() {
+                run_start = Some(i);
+            }
+        } else {
+            if let Some(rs) = run_start {
+                let len = i - rs;
+                if len >= min_gap && best.map_or(true, |b| len > b.1) {
+                    best = Some((rs, len));
+                }
+            }
+            run_start = None;
+        }
+    }
+    if let Some(rs) = run_start {
+        let len = e_idx - rs;
+        if len >= min_gap && best.map_or(true, |b| len > b.1) {
+            best = Some((rs, len));
+        }
+    }
+    if let Some((gs, glen)) = best {
+        let gap_start = gs as f64 * f.frame_ms;
+        let gap_end = (gs + glen) as f64 * f.frame_ms;
+        let take1 = (f.active_start_ms.min(gap_start), gap_start);
+        let take2r = (gap_end, f.active_end_ms);
+        let ok = |r: (f64, f64)| (r.1 - r.0) >= 120.0 && r.1 > r.0;
+        if ok(take1) && ok(take2r) {
+            return CvTakeRegions {
+                take1,
+                take2: Some(take2r),
+            };
+        }
+    }
+    CvTakeRegions {
+        take1: active,
+        take2: None,
+    }
+}
+
+/// Onset of the final consonant of a `C-V-C` take: the last deep energy dip
+/// that is followed by a burst within ~120 ms (plosive closure before the
+/// release), or the tail of the take for continuous consonants.
+fn cv_final_consonant_pos(f: &AudioFeatures, region: (f64, f64)) -> f64 {
+    let (s, e) = region;
+    if f.silent || f.rms.is_empty() || f.frame_ms <= 0.0 || f.peak_rms <= 0.0 {
+        return (e - 120.0).max(s);
+    }
+    let n = f.rms.len();
+    let rad = ((12.0 / f.frame_ms).round() as usize).max(1);
+    let mut sm = vec![0.0f64; n];
+    for i in 0..n {
+        let a = i.saturating_sub(rad);
+        let b = (i + rad + 1).min(n);
+        sm[i] = f.rms[a..b].iter().sum::<f64>() / (b - a) as f64;
+    }
+    let lo_thr = f.peak_rms * 0.30;
+    let hi_thr = f.peak_rms * 0.45;
+    let fi_from = (((s + (e - s) * 0.5) / f.frame_ms).floor() as usize).min(n.saturating_sub(1));
+    let fi_to = ((e / f.frame_ms).ceil() as usize).min(n);
+    let after = ((120.0 / f.frame_ms).round() as usize).max(1);
+    let mut best: Option<usize> = None;
+    for i in fi_from..fi_to {
+        if sm[i] < lo_thr {
+            let hi_end = (i + after * 2).min(fi_to);
+            if sm[i..hi_end].iter().any(|&v| v >= hi_thr) {
+                best = Some(i);
+            }
+        }
+    }
+    match best {
+        Some(i) => (i as f64 * f.frame_ms).max(s),
+        None => (e - 130.0).max(s),
+    }
+}
+
+/// Measured anchors of one C+V English take, computed once and shared by all
+/// aliases carved from that take (the envelope scan is O(frames), so this
+/// keeps extended recordings cheap).
+#[derive(Clone, Copy)]
+struct CvTake {
+    start: f64,
+    end: f64,
+    /// Vowel-body onset (voiced onset, clamped to the take).
+    vonset: f64,
+    /// Onset of the final consonant of a `C-V-C` take.
+    cpos: f64,
+}
+
+fn cv_take(f: &AudioFeatures, (s, e): (f64, f64)) -> CvTake {
+    let vonset = local_voiced_onset_ms(f, s, e)
+        .map(|v| v.clamp(s, e))
+        .unwrap_or((s + 30.0).min(e));
+    CvTake {
+        start: s,
+        end: e,
+        vonset,
+        cpos: cv_final_consonant_pos(f, (s, e)),
+    }
+}
+
+/// Timing for one C+V English alias. Values follow the per-category
+/// proportions of the C+V English base oto (starting `- C`/`- V`: overlap =
+/// 1/2 preutterance; middle `C`: overlap = 2x preutterance; ending `C -`/
+/// `V -` and diphthong tails: long preutterance with 1/2 overlap), anchored
+/// on the measured RMS envelope, vowel onset and final-consonant position of
+/// each take. They are estimates from a lightweight analyzer, not HSMM forced
+/// alignment.
+fn cv_english_timing(f: &AudioFeatures, take: &CvTake, kind: CvKind) -> Timing {
+    if f.silent {
+        return Timing {
+            offset: 0,
+            consonant: 90,
+            cutoff: 0,
+            preutterance: 60,
+            overlap: 30,
+        };
+    }
+    let dur = f.duration_ms;
+    let (s, e) = (take.start, take.end);
+    let len = (e - s).max(50.0);
+    let vonset = take.vonset;
+    let cpos = take.cpos;
+    let clamp = |v: f64, lo: f64, hi: f64| v.clamp(lo, hi.max(lo));
+    let mk = |offset: f64, pre: f64, ov: f64, con: f64, end_play: f64| -> Timing {
+        let offset = offset.max(0.0).min(dur);
+        let pre = clamp(pre, 1.0, (dur - offset).max(1.0));
+        let ov = clamp(ov, 0.0, (dur - offset).max(1.0));
+        let con = clamp(con, pre.min(dur - offset), (dur - offset).max(pre));
+        let cutoff = clamp_cutoff(f, offset, (dur - end_play).max(0.0), con + 40.0);
+        Timing {
+            offset: offset.round() as u32,
+            consonant: con.round() as u32,
+            cutoff,
+            preutterance: pre.round() as u32,
+            overlap: ov.round() as u32,
+        }
+    };
+    match kind {
+        CvKind::VowelStart => {
+            let offset = (vonset - 60.0).max(s - 10.0).max(0.0);
+            let pre = clamp(vonset - offset, 30.0, 120.0);
+            mk(offset, pre, pre * 0.5, pre + 110.0, e + 20.0)
+        }
+        CvKind::VowelMid => mk(
+            vonset.max(s),
+            20.0,
+            40.0,
+            70.0,
+            e + 10.0,
+        ),
+        CvKind::VowelEnd => {
+            let offset = (e - 380.0).max(vonset + 40.0).max(s);
+            let pre = clamp(e - offset, 120.0, 330.0);
+            mk(offset, pre, pre * 0.6, pre * 2.1, e + 30.0)
+        }
+        CvKind::DiphTail => {
+            let offset = (vonset + len * 0.25).min(e - 150.0).max(vonset + 30.0).max(s);
+            let pre = clamp(e - offset - 40.0, 80.0, 300.0);
+            mk(offset, pre, pre * 0.5, pre * 1.3, e + 20.0)
+        }
+        CvKind::ConsStart => {
+            let lead = clamp(vonset - s, 30.0, 220.0);
+            let offset = (s - 10.0).max(0.0);
+            mk(offset, lead, lead * 0.5, (lead + 10.0).min(320.0), vonset + 10.0)
+        }
+        CvKind::ConsMid => {
+            let offset = (cpos - 15.0).max(s);
+            mk(offset, 15.0, 30.0, 40.0, e + 10.0)
+        }
+        CvKind::ConsEnd => {
+            let offset = (cpos - 20.0).max(s);
+            let pre = clamp(e - offset - 60.0, 60.0, 170.0);
+            mk(offset, pre, pre * 0.5, (pre + 50.0).min(240.0), e + 10.0)
+        }
+        CvKind::BlendVc => {
+            // `V C` blend: the note starts inside the blend, a bit before
+            // the consonant.
+            let offset = vonset.max(s);
+            let pre = clamp(len * 0.5, 150.0, 320.0);
+            mk(offset, pre, pre * 0.6, (pre + 150.0).min((dur - offset) * 0.9), e + 20.0)
+        }
+        // Compact vowels carved from a `V-r` / `V-m/n/ng` blend (`ar`,
+        // `aen`, `aem`, ...). The phonemizer uses them directly (`star` ->
+        // `ar`), so each shape gets the same category timing as its
+        // plain-vowel counterpart, anchored inside the blend.
+        CvKind::CompactMid => mk(vonset.max(s), 25.0, 45.0, 180.0, e + 10.0),
+        CvKind::CompactStart => {
+            let offset = (vonset - 40.0).max(s - 10.0).max(0.0);
+            mk(offset, 100.0, 50.0, 310.0, e + 20.0)
+        }
+        CvKind::CompactEnd => {
+            let offset = (e - 420.0).max(vonset + 60.0).max(s);
+            let pre = clamp(e - offset, 200.0, 570.0);
+            mk(offset, pre, pre * 0.46, pre * 1.6, e + 30.0)
+        }
+        CvKind::CompactTail => {
+            let offset = (e - 400.0).max(vonset + len * 0.4).max(s);
+            let pre = clamp(e - offset - 30.0, 80.0, 260.0);
+            mk(offset, pre, pre * 0.66, (pre * 1.45).min(dur - offset), e + 20.0)
+        }
+        CvKind::Plain => {
+            // Generic single alias (breath extras): plain CV-style timing.
+            let offset = (s - 10.0).max(0.0);
+            let pre = clamp(vonset - offset, 20.0, 90.0);
+            mk(offset, pre, pre * 0.5, pre + 60.0, e + 20.0)
+        }
+    }
+}
+
+/// Render the oto entries of a C+V English (ARPAbet) bank: every parsed
+/// recording contributes its phonemizer lookup aliases (`- C`, `C`, `C -`,
+/// `_C` for continuous consonants, `- V`, `V`, `V -`, diphthong tails `V-`,
+/// blends `V C` and compact vowels `ar`/`aen`/`aem`). Unknown stems keep
+/// their raw alias with generic timing, and duplicate aliases are dropped
+/// (never renamed — the phonemizer must find the exact names).
+fn render_cv_english_specs(rc: &RenderCtx, p: &RenderParams) -> Vec<EntrySpec> {
+    let mut specs: Vec<EntrySpec> = Vec::new();
+    let mut used: HashSet<String> = HashSet::new();
+    for ctx in rc.contexts {
+        if rc.failed[ctx.wav_index] {
+            continue;
+        }
+        let Some(f) = rc.features[ctx.wav_index].as_ref() else {
+            continue;
+        };
+        let stem = match crate::otogen_english::parse_cv_stem(&ctx.alias_raw) {
+            Some(s) => s,
+            None => {
+                // Not a C+V English pattern: keep the raw alias (cleaned)
+                // with generic timing, like the Japanese path does for
+                // non-Japanese aliases.
+                let alias = format_alias_value(
+                    &normalize_alias(&ctx.alias_raw, "sample"),
+                    &rc.opts.suffix,
+                );
+                if alias.is_empty() || !used.insert(alias.clone()) {
+                    continue;
+                }
+                let t = base_timing(f, false, p, &p.cv_tune);
+                specs.push(EntrySpec {
+                    wav_index: ctx.wav_index,
+                    alias,
+                    timing: t,
+                    priority: 0,
+                    role: TimingRole::Base,
+                });
+                continue;
+            }
+        };
+        // Measure both takes once; every alias carved from the recording
+        // reuses these anchors.
+        let regions = cv_take_regions(f);
+        let take1 = cv_take(f, regions.take1);
+        let take2 = regions.take2.map(|r| cv_take(f, r));
+        let plans = crate::otogen_english::cv_alias_plans(&stem);
+        for plan in plans {
+            let take = match plan.slot {
+                CvSlot::Take1 => &take1,
+                CvSlot::Take2 => take2.as_ref().unwrap_or(&take1),
+            };
+            let role = match plan.kind {
+                CvKind::VowelStart
+                | CvKind::VowelMid
+                | CvKind::VowelEnd
+                | CvKind::DiphTail
+                | CvKind::CompactMid
+                | CvKind::CompactStart
+                | CvKind::CompactEnd
+                | CvKind::CompactTail => TimingRole::Vowel,
+                CvKind::ConsStart => TimingRole::Onset,
+                _ => TimingRole::Base,
+            };
+            let alias = format_alias_value(
+                &normalize_alias(&plan.alias, "sample"),
+                &rc.opts.suffix,
+            );
+            if alias.is_empty() || !used.insert(alias.clone()) {
+                continue;
+            }
+            let timing = cv_english_timing(f, take, plan.kind);
+            specs.push(EntrySpec {
+                wav_index: ctx.wav_index,
+                alias,
+                timing,
+                priority: 0,
+                role,
+            });
+        }
+    }
+    specs
+}
+
 fn render_specs(rc: &RenderCtx, p: &RenderParams) -> Vec<EntrySpec> {
+    if rc.kind == OtoType::CvEnglish {
+        return render_cv_english_specs(rc, p);
+    }
     let opts = rc.opts;
     let mut specs: Vec<EntrySpec> = Vec::new();
     let mut used_base: HashSet<String> = HashSet::new();
@@ -3451,7 +3824,9 @@ fn render_specs(rc: &RenderCtx, p: &RenderParams) -> Vec<EntrySpec> {
         let base_t = base_timing(f, has_cons_hint, p, tune);
         let mut base_aliases: Vec<String> = Vec::new();
         match rc.kind {
-            OtoType::Cv => {
+            // C+V English banks render through `render_cv_english_specs` and
+            // never reach this Japanese expansion.
+            OtoType::Cv | OtoType::CvEnglish => {
                 base_aliases.extend(ctx_base_aliases(ctx, &rc.base_scripts));
             }
             OtoType::Vcv => {
@@ -3928,7 +4303,13 @@ fn generate_as(opts: &Options, kind: OtoType) -> Result<Summary, String> {
 
     let has_sequence = contexts.iter().any(|c| c.seq.is_some());
     let detected_script = detect_bank_script(root, &candidates);
-    let naming = resolve_naming(opts, detected_script);
+    // C+V English banks always use ARPAbet phoneme aliases; the Japanese
+    // naming choice does not apply to them.
+    let naming = if kind == OtoType::CvEnglish {
+        Naming::English
+    } else {
+        resolve_naming(opts, detected_script)
+    };
     let roma_script = if naming == Naming::Kunrei {
         Script::Kunrei
     } else {
@@ -3973,7 +4354,9 @@ fn generate_as(opts: &Options, kind: OtoType) -> Result<Summary, String> {
 
     // Read-only corpus learning is only performed for default/high effort.
     // Low effort never scans the Singers folder or any other voicebank.
-    let priors = if opts.effort.uses_learning() && opts.use_corpus {
+    // C+V English timing is deterministic (phoneme-category anchors), so it
+    // never scans the corpus either.
+    let priors = if opts.effort.uses_learning() && opts.use_corpus && kind != OtoType::CvEnglish {
         otogen_learn::load_priors(root, opts.corpus_dir.as_deref())
     } else {
         CorpusPriors::default()
@@ -3986,7 +4369,7 @@ fn generate_as(opts: &Options, kind: OtoType) -> Result<Summary, String> {
     let mut base_quality: Option<f64> = None;
     for (idx, (p, _name)) in pass_params.iter().enumerate() {
         let specs = render_specs(&rc, p);
-        if opts.effort == Effort::Low {
+        if opts.effort == Effort::Low || kind == OtoType::CvEnglish {
             selected_specs = Some(specs);
             selected_pass = 1;
             break;
@@ -4020,12 +4403,14 @@ fn generate_as(opts: &Options, kind: OtoType) -> Result<Summary, String> {
             ));
         }
     };
-    let quality = if opts.effort == Effort::Low {
+    let quality = if opts.effort == Effort::Low || kind == OtoType::CvEnglish {
         None
     } else {
         Some(best_score)
     };
-    let learning = if !opts.effort.uses_learning() {
+    let learning = if kind == OtoType::CvEnglish {
+        "deterministic C+V English timing (phoneme-category anchors)".to_string()
+    } else if !opts.effort.uses_learning() {
         "classic base timing (low effort; corpus learning off)".to_string()
     } else if !opts.use_corpus {
         "disabled (--no-corpus); audio-only refinement".to_string()
@@ -4130,7 +4515,11 @@ fn generate_as(opts: &Options, kind: OtoType) -> Result<Summary, String> {
         oto_path,
         backup,
         oto_type: kind,
-        naming: naming_label(naming, roma_script),
+        naming: if kind == OtoType::CvEnglish {
+            "ARPAbet"
+        } else {
+            naming_label(naming, roma_script)
+        },
         wav_found: wavs.len(),
         entries,
         skipped,
@@ -4138,7 +4527,13 @@ fn generate_as(opts: &Options, kind: OtoType) -> Result<Summary, String> {
         effort: opts.effort,
         encoding: final_encoding.label(),
         encoding_source: final_source,
-        passes: opts.effort.passes(),
+        // C+V English timing is deterministic: one pass regardless of the
+        // effort level.
+        passes: if kind == OtoType::CvEnglish {
+            1
+        } else {
+            opts.effort.passes()
+        },
         selected_pass,
         quality,
         base_quality,
@@ -4157,14 +4552,16 @@ fn prompt_oto_type(detected: OtoType, reason: &str) -> Result<OtoType, String> {
     println!("  1) CV    - one alias per sample / per mora (e.g. ka, a)");
     println!("  2) VCV   - CV aliases + VCV aliases (e.g. - ka, a ka, i ka, ...)");
     println!("  3) CVVC  - CVVC aliases (e.g. ka, k a, a, - k, a -, ...)");
+    println!("  4) C+V   - C+V English / ARPAbet aliases (e.g. - b, b, b -, aa, ar)");
     let default_num = match detected {
         OtoType::Cv => "1",
         OtoType::Vcv => "2",
         OtoType::Cvvc | OtoType::VcvCvvc => "3",
+        OtoType::CvEnglish => "4",
     };
     loop {
         print!(
-            "Select 1/2/3 [{} = {}]: ",
+            "Select 1/2/3/4 [{} = {}]: ",
             default_num,
             detected.label()
         );
@@ -4176,20 +4573,23 @@ fn prompt_oto_type(detected: OtoType, reason: &str) -> Result<OtoType, String> {
         if n == 0 {
             println!();
             return Err(
-                "no choice entered; oto.ini was not changed (run again and select 1, 2 or 3, or pass --type cv|vcv|cvvc or --yes)"
+                "no choice entered; oto.ini was not changed (run again and select 1-4, or pass --type cv|vcv|cvvc|c+v or --yes)"
                     .to_string(),
             );
         }
-        match line.trim().to_ascii_lowercase().as_str() {
+        let answer = line.trim().to_ascii_lowercase();
+        match answer.as_str() {
             "" => return Ok(detected),
-            "1" | "cv" => return Ok(OtoType::Cv),
-            "2" | "vcv" => return Ok(OtoType::Vcv),
-            "3" | "cvvc" => return Ok(OtoType::Cvvc),
             "q" | "quit" | "exit" => return Err("cancelled by user".to_string()),
-            other => println!(
-                "Invalid choice '{}'. Please enter 1 (CV), 2 (VCV) or 3 (CVVC).",
-                other
-            ),
+            // Accept the same spellings as `--type` (cv, vcv, cvvc, c+v,
+            // cpv, cv+, ...).
+            other => match parse_type_choice(other) {
+                Ok(k) => return Ok(k),
+                Err(_) => println!(
+                    "Invalid choice '{}'. Please enter 1 (CV), 2 (VCV), 3 (CVVC) or 4 (C+V English).",
+                    other
+                ),
+            },
         }
     }
 }
@@ -4199,6 +4599,12 @@ fn resolve_kind(opts: &Options) -> Result<OtoType, String> {
         return Ok(k);
     }
     if opts.yes {
+        // `--yes` uses CV with auto naming, but a confidently detected
+        // C+V English bank must not be rendered with Japanese CV aliases.
+        let (detected, _) = detect_bank_type(opts);
+        if detected == OtoType::CvEnglish {
+            return Ok(detected);
+        }
         return Ok(OtoType::Cv);
     }
     let (detected, reason) = detect_bank_type(opts);
@@ -4475,19 +4881,28 @@ fn print_summary(s: &Summary) {
         s.index_entries,
         s.skipped.len()
     );
-    println!(
-        "  effort: {} ({} render passes) | selected pass: {}",
-        s.effort.label(),
-        s.passes,
-        s.selected_pass
-    );
-    if let (Some(q), Some(b)) = (s.quality, s.base_quality) {
+    if s.oto_type == OtoType::CvEnglish {
+        // A single deterministic pass: effort and corpus learning do not
+        // apply, so the classic effort/quality/learning lines would only
+        // mislead.
         println!(
-            "  quality cost: {:.2} (base pass {:.2}, lower is better)",
-            q, b
+            "  timing: deterministic C+V English anchors (single pass; effort and corpus learning are not used)"
         );
+    } else {
+        println!(
+            "  effort: {} ({} render passes) | selected pass: {}",
+            s.effort.label(),
+            s.passes,
+            s.selected_pass
+        );
+        if let (Some(q), Some(b)) = (s.quality, s.base_quality) {
+            println!(
+                "  quality cost: {:.2} (base pass {:.2}, lower is better)",
+                q, b
+            );
+        }
+        println!("  learning: {}", s.learning);
     }
-    println!("  learning: {}", s.learning);
     if let Some(b) = &s.backup {
         println!("  backup: {}", b.display());
     }
@@ -4509,14 +4924,21 @@ fn gui_text(s: &Summary) -> String {
         s.entries,
         s.skipped.len()
     );
-    t.push_str(&format!(
-        "\nEncoding: {} ({})\nEffort: {} ({} render passes)\nLearning: {}",
-        s.encoding,
-        s.encoding_source,
-        s.effort.label(),
-        s.passes,
-        s.learning
-    ));
+    if s.oto_type == OtoType::CvEnglish {
+        t.push_str(&format!(
+            "\nEncoding: {} ({})\nTiming: deterministic C+V English anchors (single pass)",
+            s.encoding, s.encoding_source
+        ));
+    } else {
+        t.push_str(&format!(
+            "\nEncoding: {} ({})\nEffort: {} ({} render passes)\nLearning: {}",
+            s.encoding,
+            s.encoding_source,
+            s.effort.label(),
+            s.passes,
+            s.learning
+        ));
+    }
     if let Some(b) = &s.backup {
         t.push_str(&format!("\nBackup: {}", b.display()));
     }
@@ -4549,14 +4971,22 @@ pub fn run_cli(args: &[OsString], drag_drop: bool) -> ExitCode {
                 Ok(k) => k,
                 Err(e) => return prompt_failure(e, show_gui),
             };
-            if let Err(e) = resolve_naming_prompt(&mut opts) {
-                return prompt_failure(e, show_gui);
+            // C+V English banks use ARPAbet aliases and deterministic
+            // single-pass timing; the Japanese naming choice and the effort
+            // level do not apply, so only the encoding is asked. Japanese
+            // banks keep the classic order: naming, encoding, effort.
+            if kind != OtoType::CvEnglish {
+                if let Err(e) = resolve_naming_prompt(&mut opts) {
+                    return prompt_failure(e, show_gui);
+                }
             }
             if let Err(e) = resolve_encoding_prompt(&mut opts) {
                 return prompt_failure(e, show_gui);
             }
-            if let Err(e) = resolve_effort_prompt(&mut opts) {
-                return prompt_failure(e, show_gui);
+            if kind != OtoType::CvEnglish {
+                if let Err(e) = resolve_effort_prompt(&mut opts) {
+                    return prompt_failure(e, show_gui);
+                }
             }
             println!("moresampler-rs otogen: rendering {} oto.ini...", kind.label());
             match generate_as(&opts, kind) {
@@ -6171,6 +6601,222 @@ mod tests {
         let text = fs::read_to_string(&s.oto_path).unwrap();
         assert_eq!(oto_aliases_for(&text, "_か.wav"), vec!["- か"]);
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cv_english_bank_detects_and_renders_arpabet_aliases() {
+        let root = std::env::temp_dir().join("moresampler_rs_otogen_cven_test");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        // Synthesize recordings with amplitude parts: ("dur_ms@freq", amp).
+        let fs_rate = 44100u32;
+        let parts_tone = |parts: &[(&str, f64)]| -> Vec<f32> {
+            let mut samples = Vec::new();
+            let mut phase = 0.0f32;
+            for &(spec, amp) in parts {
+                let (dur_ms, freq) = match spec.split_once('@') {
+                    Some((d, f)) => (d.parse::<f64>().unwrap(), f.parse::<f32>().unwrap()),
+                    None => (spec.parse::<f64>().unwrap(), 220.0f32),
+                };
+                let n = (fs_rate as f64 * dur_ms / 1000.0).round() as usize;
+                for _ in 0..n {
+                    phase += 2.0 * std::f32::consts::PI * freq / fs_rate as f32;
+                    samples.push(amp as f32 * phase.sin());
+                }
+            }
+            samples
+        };
+        // C-V-C consonant take: burst, vowel body, burst, tail.
+        let take = parts_tone(&[
+            ("60@180", 0.35),
+            ("300@220", 0.8),
+            ("60@200", 0.5),
+            ("120@220", 0.0),
+        ]);
+        // Extended take: first half, `sil` gap, iy-anchored second half.
+        let mut ext = parts_tone(&[
+            ("60@180", 0.35),
+            ("280@220", 0.8),
+            ("60@200", 0.5),
+        ]);
+        ext.extend(parts_tone(&[("220@220", 0.0)]));
+        ext.extend(parts_tone(&[
+            ("60@180", 0.35),
+            ("280@330", 0.8),
+            ("60@300", 0.5),
+            ("120@330", 0.0),
+        ]));
+        let vowel = parts_tone(&[
+            ("80@220", 0.0),
+            ("500@220", 0.8),
+            ("120@220", 0.0),
+        ]);
+        let diph = parts_tone(&[
+            ("80@220", 0.0),
+            ("250@220", 0.8),
+            ("250@330", 0.6),
+            ("120@330", 0.0),
+        ]);
+        // `aa-r` blend: vowel body then the r-colored tail.
+        let blend_r = parts_tone(&[
+            ("80@220", 0.0),
+            ("350@220", 0.8),
+            ("280@160", 0.55),
+            ("120@160", 0.0),
+        ]);
+        let blend_n = parts_tone(&[
+            ("80@220", 0.0),
+            ("300@220", 0.8),
+            ("250@220", 0.5),
+            ("120@220", 0.0),
+        ]);
+        let breath = parts_tone(&[
+            ("80@220", 0.0),
+            ("260@700", 0.3),
+            ("120@700", 0.0),
+        ]);
+        let nasal = parts_tone(&[
+            ("80@220", 0.0),
+            ("400@220", 0.6),
+            ("120@220", 0.0),
+        ]);
+
+        crate::audio::write_wav(&root.join("b_ax_b.wav"), &take, fs_rate, 16).unwrap();
+        crate::audio::write_wav(&root.join("b_ax_b_sil_b_iy_b.wav"), &ext, fs_rate, 16).unwrap();
+        crate::audio::write_wav(&root.join("aa.wav"), &vowel, fs_rate, 16).unwrap();
+        crate::audio::write_wav(&root.join("ay.wav"), &diph, fs_rate, 16).unwrap();
+        crate::audio::write_wav(&root.join("aa_r.wav"), &blend_r, fs_rate, 16).unwrap();
+        crate::audio::write_wav(&root.join("ae_n.wav"), &blend_n, fs_rate, 16).unwrap();
+        crate::audio::write_wav(&root.join("br.wav"), &breath, fs_rate, 16).unwrap();
+        crate::audio::write_wav(&root.join("n.wav"), &nasal, fs_rate, 16).unwrap();
+
+        // Auto-detection recognizes the bank as C+V English.
+        let opts = Options::new_test(root.clone());
+        let (detected, reason) = detect_bank_type(&opts);
+        assert_eq!(detected, OtoType::CvEnglish, "{}", reason);
+
+        // A Japanese bank must not be detected as C+V English.
+        let jp = std::env::temp_dir().join("moresampler_rs_otogen_cven_jp_test");
+        let _ = fs::remove_dir_all(&jp);
+        fs::create_dir_all(&jp).unwrap();
+        let tone = synthetic_tone(0.3, 220.0, 0.05);
+        for name in ["ka.wav", "ki.wav", "ku.wav", "ke.wav", "ko.wav", "shi.wav", "n.wav"] {
+            crate::audio::write_wav(&jp.join(name), &tone, 44100, 16).unwrap();
+        }
+        let jo = Options::new_test(jp.clone());
+        let (jd, _) = detect_bank_type(&jo);
+        assert_ne!(jd, OtoType::CvEnglish);
+        let _ = fs::remove_dir_all(&jp);
+
+        // Render C+V English oto.ini.
+        let s = generate_as(&opts, OtoType::CvEnglish).unwrap();
+        assert_eq!(s.oto_type, OtoType::CvEnglish);
+        assert_eq!(s.naming, "ARPAbet");
+        assert_eq!(s.passes, 1);
+        let text = fs::read_to_string(&s.oto_path).unwrap();
+
+        // Every phonemizer lookup alias is present with the right shape.
+        assert_eq!(
+            oto_aliases_for(&text, "b_ax_b.wav"),
+            vec!["- b", "b", "b -"],
+            "{}",
+            text
+        );
+        assert_eq!(
+            oto_aliases_for(&text, "b_ax_b_sil_b_iy_b.wav"),
+            // The plain take already owns `- b`/`b`/`b -`, so the extended
+            // recording contributes only its second-half `by` aliases.
+            vec!["- by", "by", "by -"],
+            "{}",
+            text
+        );
+        assert_eq!(
+            oto_aliases_for(&text, "aa.wav"),
+            vec!["- aa", "aa", "aa -"],
+            "{}",
+            text
+        );
+        assert_eq!(
+            oto_aliases_for(&text, "ay.wav"),
+            vec!["- ay", "ay", "ay-", "ay -"],
+            "{}",
+            text
+        );
+        assert_eq!(
+            oto_aliases_for(&text, "aa_r.wav"),
+            vec!["aa r", "- ar", "ar", "ar -", "ar-"],
+            "{}",
+            text
+        );
+        // `m`/`n`/`ng` blends add the compact `VC` alias family.
+        assert_eq!(
+            oto_aliases_for(&text, "ae_n.wav"),
+            vec!["ae n", "- aen", "aen", "aen -", "aen-"],
+            "{}",
+            text
+        );
+        assert_eq!(oto_aliases_for(&text, "br.wav"), vec!["br"], "{}", text);
+        // Continuous consonants also get the `_C` alias.
+        assert_eq!(
+            oto_aliases_for(&text, "n.wav"),
+            vec!["- n", "n", "n -", "_n"],
+            "{}",
+            text
+        );
+        // No Japanese aliases are generated for an English bank.
+        assert!(!text.contains('あ'), "{}", text);
+        assert!(!text.contains("ka"), "{}", text);
+
+        // A sparse bank (2 strong markers of 9 stems) is only detected as
+        // C+V English when the folder name mentions `C+V`, `CPV` or English.
+        let sparse_names = [
+            "b_ax_b.wav",
+            "aa.wav",
+            "a.wav",
+            "e.wav",
+            "i.wav",
+            "o.wav",
+            "u.wav",
+            "n.wav",
+            "m.wav",
+        ];
+        let write_sparse = |dir: &Path| {
+            fs::create_dir_all(dir).unwrap();
+            for name in sparse_names {
+                let samples = if name == "b_ax_b.wav" {
+                    take.clone()
+                } else {
+                    vowel.clone()
+                };
+                crate::audio::write_wav(&dir.join(name), &samples, fs_rate, 16).unwrap();
+            }
+        };
+        let hinted = std::env::temp_dir().join("moresampler_rs_otogen_cven C+V bank");
+        let neutral = std::env::temp_dir().join("moresampler_rs_otogen_cven_neutral");
+        let _ = fs::remove_dir_all(&hinted);
+        let _ = fs::remove_dir_all(&neutral);
+        write_sparse(&hinted);
+        write_sparse(&neutral);
+        let (hd, _) = detect_bank_type(&Options::new_test(hinted.clone()));
+        assert_eq!(hd, OtoType::CvEnglish);
+        let (nd, _) = detect_bank_type(&Options::new_test(neutral.clone()));
+        assert_ne!(nd, OtoType::CvEnglish);
+        let _ = fs::remove_dir_all(&hinted);
+        let _ = fs::remove_dir_all(&neutral);
+
+        // Timing sanity: fields parse and stay plausible.
+        for line in text.lines() {
+            let rest = line.split('=').nth(1).unwrap();
+            let f: Vec<u64> = rest
+                .split(',')
+                .skip(1) // the alias field is not numeric
+                .map(|v| v.parse().unwrap())
+                .collect();
+            assert_eq!(f.len(), 5, "{}", line);
+            assert!(f[3] >= 1, "preutterance > 0: {}", line);
+        }
         let _ = fs::remove_dir_all(&root);
     }
 }

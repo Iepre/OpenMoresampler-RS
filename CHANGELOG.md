@@ -1,8 +1,38 @@
 # Changelog
 
-## v1.3.0 — December 2026 (Analysis cache & broader otogen coverage)
+## v1.3.0 — December 2026 (Analysis cache, broader otogen coverage, C+V English)
 
 ### New features
+
+- **C+V English (ARPAbet) auto oto.ini** — otogen now recognizes and renders
+  C+V English voicebanks (the compact format used by the OpenUtau "EN C+V"
+  phonemizer; Veria/Biggity_Boy style reclists). Recordings are parsed by
+  shape — consonant takes (`b-ax-b`, `b_ax_b`, extended
+  `b_ax_b_sil_b_iy_b` with a `sil` split), plain vowels and the romaji five
+  (`aa`, `eh`, ... `a e i o u`), standalone r-colored vowels (`air`, `axr`,
+  ...), diphthongs (`aw ay ea ey ow oy`), V-C blends (`aa-r`, `ae-n`,
+  `ae-ng`, `ea_ng`, `ih_r`, ...), the glottal stop `q`, doubled takes
+  (`dd`, `tt`, `kk`), palatalized/cluster consonants (`by`, `ky`, `dr`, `tr`,
+  ...) and breath extras (`br`) — and get the exact alias shapes the
+  phonemizer looks up: `- C` / `C` / `C -`, `_C` / `_Cy` for continuous
+  consonants, `- V` / `V` / `V -`, diphthong second-vowel tails `V-` (`ay-`,
+  `ea-`), blends `V C` (`aa r`, `ae n`) and the compact vowels carved from
+  them (`ar`, `- ar`, `ar -`, `ar-`, `ir`, `ur`, ... from `V-r`; `- aen`,
+  `aen`, `aen -`, `aen-` from `V-n`/`V-m`/`V-ng`). Timing follows the C+V
+  base-oto category proportions (starting overlap = 1/2 preutterance, middle
+  consonant overlap = 2x preutterance, long ending preutterances) anchored
+  on the measured RMS envelope, voiced onset and final-consonant position of
+  each take, measured once per take and reused by every alias; extended takes
+  are split at their `sil` gap so `by`-style aliases come from the `iy` half.
+  Banks are auto-detected from their recording shapes (strong markers must
+  dominate; folder names mentioning English/CPV/C+V also help sparse banks),
+  selectable as `--type c+v` (aliases `cpv`, `cv+`, `cveng`, `cven`,
+  `english-cv`, menu choice `4`); `--yes` keeps the detection. C+V English is
+  deterministic: the Japanese naming prompt and the effort prompt are
+  skipped, only the encoding is asked, corpus learning is never used, and the
+  summary reports `aliases: ARPAbet` with deterministic timing. Duplicate
+  aliases are dropped instead of renamed (`b_2` would break the phonemizer),
+  and unknown stems keep their raw alias with generic timing.
 
 - **`.rsr` analysis cache** — the resampler now caches the YIN F0 analysis
   (F0, smoothed F0 and periodicity clarity) in a compact `RSR1` sidecar next
@@ -38,7 +68,11 @@
 - `.rsr` cache probe covers cache-hit identity and no-rewrite, corrupt and
   mtime-stale regeneration, unwritable cache path, and `_f` bypass; a new
   concurrent-save unit test checks atomic temp-file writes.
-- 62 unit tests (up from 57), all passing.
+- 67 unit tests (up from 57), all passing, including a full C+V English
+  bank fixture (detection, alias shapes, extended-take split, r-colored
+  vowels, timing sanity) and an end-to-end probe covering `--type c+v`,
+  interactive choice `4`, Enter-accept, `--yes` auto-detect, Japanese banks
+  staying CV, `q`/EOF safety, backup and no-rename dedup.
 - E2E regression on a real bank copy: `--yes` CV/UTF-8, `--passes 4` custom
   effort, `--type auto` VCV prompt and `oto.ini.bak` rewrite backup all pass;
   `--effort low`, `--passes 1` and classic output remain byte-identical

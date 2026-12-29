@@ -44,15 +44,15 @@ analysis-only call (no file written) and is still handled by Rust.
 
 ## Otogen: automatic `oto.ini` generation (native Rust)
 
-Otogen is implemented natively in Rust (`src/otogen.rs` and
-`src/otogen_mora.rs`), so generating `oto.ini` does **not** need the companion
-C core. Drop a voicebank folder onto `moresampler-rs.exe` (Explorer passes the
-folder as the only argument), or call it from the command line:
+Otogen is implemented natively in Rust (`src/otogen.rs`, `src/otogen_mora.rs`
+and `src/otogen_english.rs`), so generating `oto.ini` does **not** need the
+companion C core. Drop a voicebank folder onto `moresampler-rs.exe` (Explorer
+passes the folder as the only argument), or call it from the command line:
 
-- **Auto-detection + CV / VCV / CVVC and alias-naming choices**: before
-  rendering, otogen inspects the bank (WAV names, `index.csv`, any existing
-  `oto.ini`, folder name) and shows the most likely oto.ini type and alias
-  script, then asks you to choose the type to render and how the aliases
+- **Auto-detection + CV / VCV / CVVC / C+V English and alias-naming choices**:
+  before rendering, otogen inspects the bank (WAV names, `index.csv`, any
+  existing `oto.ini`, folder name) and shows the most likely oto.ini type and
+  alias script, then asks you to choose the type to render and how the aliases
   should be named:
 
   ```text
@@ -62,7 +62,8 @@ folder as the only argument), or call it from the command line:
     1) CV    - one alias per sample / per mora (e.g. ka, a)
     2) VCV   - CV aliases + VCV aliases (e.g. - ka, a ka, i ka, ...)
     3) CVVC  - CVVC aliases (e.g. ka, k a, a, - k, a -, ...)
-  Select 1/2/3 [3 = CVVC]:
+    4) C+V   - C+V English / ARPAbet aliases (e.g. - b, b, b -, aa, ar)
+  Select 1/2/3/4 [3 = CVVC]:
 
   Choose how generated aliases are named:
     1) Romaji        - ka, shi, ... (ti = てぃ, di = でぃ, ...)
@@ -86,24 +87,30 @@ folder as the only argument), or call it from the command line:
   Select 1/2/3/4 [2 = Default]:
   ```
 
-  For the type prompt, enter `1`/`cv`, `2`/`vcv`, `3`/`cvvc`, `q` to cancel
-  without touching `oto.ini`, or press Enter to accept the auto-detected
-  suggestion shown in brackets. For the naming prompt, enter `1`..`5` (or
-  `romaji`, `hiragana`, `katakana`, `rmj+hrng`, `rmj_hrng+ktnk`, `koon`).
-  For the encoding prompt, enter `1` (UTF-8), `2` (`shift_jis`/`sjis`/`cp932`)
-  or `3` (auto; the bracketed text shows what auto would detect). For the
-  effort prompt, enter `1`/`low`, `2`/`default`, `3`/`high` or `4`/`custom`;
-  `custom` then asks for a pass count in 1-64 (Enter = 5). Invalid input
+  For the type prompt, enter `1`/`cv`, `2`/`vcv`, `3`/`cvvc`, `4`/`c+v` (also
+  `cpv`, `cv+`, `cveng`, `english-cv`, ...), `q` to cancel without touching
+  `oto.ini`, or press Enter to accept the auto-detected suggestion shown in
+  brackets. For the naming prompt, enter `1`..`5` (or `romaji`, `hiragana`,
+  `katakana`, `rmj+hrng`, `rmj_hrng+ktnk`, `koon`). For the encoding prompt,
+  enter `1` (UTF-8), `2` (`shift_jis`/`sjis`/`cp932`) or `3` (auto; the
+  bracketed text shows what auto would detect). For the effort prompt, enter
+  `1`/`low`, `2`/`default`, `3`/`high` or `4`/`custom`; `custom` then asks for
+  a pass count in 1-64 (Enter = 5). **C+V English banks** always use ARPAbet
+  aliases and deterministic single-pass timing, so both the naming prompt and
+  the effort prompt are skipped and only the encoding is asked. Invalid input
   re-asks; `q` cancels without touching `oto.ini`; closing stdin (EOF) at any
   prompt cancels with an error and leaves `oto.ini` unchanged, so scripts
   should pass `--type`, `--format` / `--naming`, `--encoding` and `--effort`
   (or `--yes`).
-  `--type cv|vcv|cvvc` (and the compatible `--vcv` / `--cvvc` flags) skip the
-  type question; `--type auto` still asks. `--format X` or `--naming N` skips
-  the naming question; the naming prompt is shown whenever the format is still
-  `auto` and `--yes` was not given. `--encoding X` skips the encoding question;
-  `--effort X` / `--passes N` skips the effort question. `--yes` skips all
-  questions and renders CV with auto encoding and Default effort.
+  `--type cv|vcv|cvvc|c+v` (and the compatible `--vcv` / `--cvvc` flags) skip
+  the type question; `--type auto` still asks. `--format X` or `--naming N`
+  skips the naming question; the naming prompt is shown whenever the format is
+  still `auto` and `--yes` was not given (never for C+V English). `--encoding
+  X` skips the encoding question; `--effort X` / `--passes N` skips the effort
+  question (effort is ignored by C+V English). `--yes` skips all questions and
+  renders CV with auto encoding and Default effort, except that a confidently
+  auto-detected C+V English bank keeps C+V English instead of being forced to
+  Japanese CV.
 - **Bank type auto-detection** (suggestion only; you still confirm the type):
   - existing `oto.ini` aliases with CVVC shapes (`- k`, `k a`, `a k`, `a -`)
     suggest **CVVC**; existing spaced VCV aliases (`- ka`, `a ka`, `n ka`)
@@ -113,6 +120,15 @@ folder as the only argument), or call it from the command line:
     suggest **CVVC**;
   - dedicated VCV-shaped files (`_ka`, `-ka`, `a ka`, `a k a`) and multi-mora
     sequences without an `N` row suggest **VCV**;
+  - C+V English-shaped stems (`- C`/`C` consonant takes, `V-C` blends, ARPAbet
+    vowels, diphthongs, r-colored vowels, extended `_sil_` takes, `br` extras)
+    are scored by strong markers (consonant takes, blends, diphthongs, vowel
+    letters beyond the romaji five) and weak markers (romaji `a e i o u`,
+    single consonants, breath). **C+V English** is suggested only when strong
+    markers clearly dominate — so Japanese banks with a few romaji vowels are
+    never mistaken for English. Folder names containing `english`, `cpv` or
+    `c+v` lower the bar for sparse banks (for example a 28-stem bank with no
+    VC blends);
   - single-mora recordings suggest **CV**.
 - **Alias naming choices** (`1`..`5` at the prompt, `--naming N`, or
   `--format`):
@@ -136,7 +152,8 @@ folder as the only argument), or call it from the command line:
     the bank gets aliases in all selected scripts. Multi-token index aliases
     such as `k a` and non-Japanese aliases are kept verbatim once.
   - `--format english` keeps non-Japanese aliases as-is and defaults CVVC to
-    phonemes only (historical behaviour).
+    phonemes only (historical behaviour). C+V English banks always use ARPAbet
+    aliases and ignore `--format` / `--naming`.
 - **Alias script auto-detection** (`--format auto`, the default): candidate
   aliases from `index.csv`/WAV filenames plus aliases in an existing `oto.ini`
   are counted. Kana aliases select **Hiragana** (or **Katakana** when the
@@ -174,6 +191,34 @@ folder as the only argument), or call it from the command line:
     onset (`- k`, or `- a` for vowel-initial), one CV alias per mora, inter-mora
     transitions (`a k`, `i k`, ..., `a n`, `n k`, always romaji/phoneme), and
     the final trailing alias (`a -`, `n -`, `e -`).
+  - **C+V English (ARPAbet)**: recordings are parsed by shape and rendered
+    with the alias forms the OpenUtau EN C+V phonemizer looks up:
+    - consonant takes (`b-ax-b`, `b_ax_b`, extended `b_ax_b_sil_b_iy_b` with
+      a `sil` split between two takes): `- C`, `C`, `C -`; a second `iy` take
+      adds `- Cy`, `Cy`, `Cy -`; continuous consonants (`dh f hh l lx m n ng r
+      s sh th v w y z zh`) also get `_C` and `_Cy` (`_n`, `_s`, `_sy`);
+    - plain vowels (`aa`, `ae`, `eh`, ... plus the romaji five `a e i o u`)
+      and standalone r-colored vowels (`air`, `axr`, ...): `- V`, `V`, `V -`;
+      diphthongs (`aw ay ea ey ow oy`) add the second-vowel tail `V-` (`ay-`,
+      `ea-`); r-colored vowels add `X-` (`air-`, `axr-`);
+    - V-C blends (`aa-r`, `ae-n`, `ae-ng`, `ea_n`, `ih_r`, ...): always the
+      spaced alias `V C` (`aa r`, `ae n`, `ea ng`); `V-r` blends also emit the
+      compact r-colored family (`- ar`, `ar`, `ar -`, `ar-`, and likewise
+      `ir`/`ur`/...), `V-n`/`V-m`/`V-ng` blends emit the compact family
+      (`- aen`, `aen`, `aen -`, `aen-`, `- aeng`, ...), other blends emit
+      only `V C`;
+    - the glottal stop `q`, doubled takes (`dd`, `tt`, `kk`),
+      palatalized/cluster consonants (`by`, `ky`, `dr`, `tr`, ...) and breath
+      extras (`br`, `br1`, ...) are recognized as well; unknown stems keep
+      their cleaned raw alias with generic timing.
+    Duplicate aliases are dropped rather than renamed (`b_2` would break
+    lookup). Timing is deterministic: each take's voiced onset and
+    final-consonant position are measured once and reused by every alias
+    carved from it, with category proportions from the C+V base oto
+    (starting overlap = 1/2 preutterance, middle consonant overlap = 2x
+    preutterance, long ending preutterances and compact-vowel anchors).
+    Effort levels and corpus learning do not apply; the summary reports
+    `aliases: ARPAbet` and deterministic single-pass timing.
   - **Continuous multi-mora recordings**: `-`, `_` and `/` are treated as mora
     separators, e.g. `ka-ki-ku-ke-ko-ka-N-ka.wav`, `a_a_i_a_u.wav`,
     `ka/ki/ku.wav`, or `index.csv` aliases like `ta/ti/tu`. Each token must be
@@ -269,32 +314,37 @@ folder as the only argument), or call it from the command line:
     consonant-only boundary (`- k`), and the vowel region (`a`, `a -`);
   - continuous multi-mora samples are divided uniformly across the active
     region, with internal boundaries snapped to nearby smoothed RMS dips, and
-    each mora/onset/transition/trailing alias gets its own timing slice.
+    each mora/onset/transition/trailing alias gets its own timing slice;
+  - C+V English aliases use the deterministic category timing described
+    above (voiced onset + final-consonant anchors, measured once per take);
+    no corpus scan or multi-pass scoring is performed.
   This is a lightweight self-contained analyzer, not the original HSMM/G2P
   forced-alignment model.
 - **Safe output**: an existing `oto.ini` is backed up to `oto.ini.bak` before
   writing. Duplicate aliases outside sequences are renamed with `_2`, `_3`, ...
-  automatically; repeated moras inside a continuous sequence keep their
-  duplicate alias names because each occurrence has its own offset.
-  `--update` preserves existing entries whose WAV files are not regenerated.
+  automatically (C+V English aliases are the exception: duplicates are
+  dropped, never renamed, so the phonemizer lookup stays exact); repeated
+  moras inside a continuous sequence keep their duplicate alias names because
+  each occurrence has its own offset. `--update` preserves existing entries
+  whose WAV files are not regenerated.
 - **Drag-and-drop feedback**: when launched by dropping a folder onto the
   executable in Windows Explorer, a message box reports the result (or the
   error). Set `MORESAMPLER_NO_GUI=1` to suppress it.
 
 | Option | Behaviour in the native Rust otogen |
 |---|---|
-| `--type cv\|vcv\|cvvc\|auto` (also `--oto-type`) | Render the selected oto.ini type without asking; `auto` keeps auto-detection but still asks |
-| `--format auto\|hiragana\|romaji\|katakana\|kunrei\|english\|romaji_hiragana\|romaji_hiragana_katakana\|all\|1\|2\|3` | Alias naming / script for base aliases and default styles; `auto` (default) detects the script from index/filenames/existing oto.ini; single-script values convert single-token aliases; combined values emit every listed script (`romaji_hiragana` = `ka` + `か`, `romaji_hiragana_katakana`/`all` = `ka` + `か` + `カ`); `kunrei`/`koon` = Kunrei-shiki romaji; legacy `1/2/3` = hiragana/romaji/english |
-| `--naming 1\|2\|3\|4\|5\|auto` | Naming choice using the prompt numbering: `1` Romaji, `2` Hiragana, `3` Katakana, `4` Romaji+Hiragana (`rmj+hrng`), `5` Romaji+Hiragana+Katakana (`rmj_hrng+ktnk`); `auto` returns to detection; supplying it skips the naming prompt |
-| `--yes`, `-y` | Skip all questions; use CV, auto encoding and Default effort |
+| `--type cv\|vcv\|cvvc\|c+v\|auto` (also `--oto-type`) | Render the selected oto.ini type without asking; C+V English also accepts `cpv`, `cv+`, `cveng`, `cven`, `cv-english`, `c+v-english`, `english-cv`, `4`; `auto` keeps auto-detection but still asks |
+| `--format auto\|hiragana\|romaji\|katakana\|kunrei\|english\|romaji_hiragana\|romaji_hiragana_katakana\|all\|1\|2\|3` | Alias naming / script for base aliases and default styles; `auto` (default) detects the script from index/filenames/existing oto.ini; single-script values convert single-token aliases; combined values emit every listed script (`romaji_hiragana` = `ka` + `か`, `romaji_hiragana_katakana`/`all` = `ka` + `か` + `カ`); `kunrei`/`koon` = Kunrei-shiki romaji; legacy `1/2/3` = hiragana/romaji/english. Ignored for C+V English, which always uses ARPAbet aliases |
+| `--naming 1\|2\|3\|4\|5\|auto` | Naming choice using the prompt numbering: `1` Romaji, `2` Hiragana, `3` Katakana, `4` Romaji+Hiragana (`rmj+hrng`), `5` Romaji+Hiragana+Katakana (`rmj_hrng+ktnk`); `auto` returns to detection; supplying it skips the naming prompt (never asked for C+V English) |
+| `--yes`, `-y` | Skip all questions; use CV, auto encoding and Default effort. If the bank is confidently auto-detected as C+V English, `--yes` keeps C+V English instead (ARPAbet aliases, deterministic single pass) |
 | `--overwrite` / `--update` | Replace `oto.ini` (default) or preserve entries for files not regenerated |
 | `--vcv [1..15]` / `--no-vcv` | Generate VCV aliases with style 1–15 (or disable VCV) |
 | `--cvvc [1..8]` / `--no-cvvc` | Generate CVVC aliases with style 1–8 (or disable CVVC) |
 | `--vcv-alias N`, `--cvvc-alias N` | Explicit alias style (VCV 1–15, CVVC 1–8) |
 | `--exclude` / `--no-exclude` | Omit phoneme CVVC aliases when hiragana/katakana/romaji alternatives exist |
 | `--rename` / `--no-rename` | Accepted (duplicate aliases are always made unique) |
-| `--suffix TEXT` | Suffix appended to every generated alias |
-| `--effort low\|default\|high\|custom` | Otogen effort level (default: `default`; asked interactively when omitted). `low` = classic base pass (no learning; byte-identical timing to v1.1); `default` = 3 render passes + read-only OpenUtau Singers timing priors; `high` = 7 render passes with richer refinement; `custom` = user-chosen number of render passes (also `custom=N` / `custom:N`). The pass list is a prefix chain, so `custom 1/3/7` reproduce low/default/high exactly and quality cost never increases as the pass count grows |
+| `--suffix TEXT` | Suffix appended to every generated alias (also applies to C+V English; omit it for the phonemizer's exact lookup names) |
+| `--effort low\|default\|high\|custom` | Otogen effort level for Japanese banks (default: `default`; asked interactively when omitted). `low` = classic base pass (no learning; byte-identical timing to v1.1); `default` = 3 render passes + read-only OpenUtau Singers timing priors; `high` = 7 render passes with richer refinement; `custom` = user-chosen number of render passes (also `custom=N` / `custom:N`). The pass list is a prefix chain, so `custom 1/3/7` reproduce low/default/high exactly and quality cost never increases as the pass count grows. C+V English ignores effort: it always renders a single deterministic pass and never scans the corpus (the prompt is skipped too) |
 | `--passes N` | Number of render passes for custom effort (1-64); implies `--effort custom` when `--effort` is omitted |
 | `--encoding auto\|utf-8\|shift_jis` | Output encoding of `oto.ini` (default: `auto`; asked interactively when omitted). Also accepts `utf8`, `sjis`, `cp932`, `windows-31j` and `1/2/3`. `auto` keeps the existing `oto.ini` encoding when detectable, else `character.yaml` `text_file_encoding`, else the dominant WAV filename script (Japanese → Shift_JIS), else UTF-8; it falls back to UTF-8 when a line cannot be CP932-encoded. An explicit `shift_jis` fails with a clear error (and no write) instead of corrupting the file |
 | `--corpus DIR` | Read-only `oto.ini` corpus root for learning (default: `Documents\OpenUtau\Singers`, or `MORESAMPLER_OTOGEN_CORPUS`) |
@@ -340,6 +390,11 @@ moresampler-rs.exe --otogen "D:\voicebank" --type cvvc --no-corpus --yes
 # Output encoding: utf-8, shift_jis (classic UTAU/CP932) or auto
 moresampler-rs.exe --otogen "D:\voicebank" --type vcv --encoding shift_jis --yes
 moresampler-rs.exe --otogen "D:\voicebank" --type vcv --encoding auto --yes
+
+# C+V English (ARPAbet) voicebank: detected automatically, or force type c+v.
+# Single deterministic pass; only the encoding prompt is asked interactively.
+moresampler-rs.exe --otogen "D:\voicebank" --type c+v --yes
+moresampler-rs.exe --otogen "D:\voicebank" --yes
 ```
 
 ### Otogen effort levels and read-only learning
@@ -349,7 +404,9 @@ them against the audio and against timing priors learned from existing
 OpenUtau voicebanks. The effort is selectable in the interactive menu
 (`1` Low / `2` Default / `3` High / `4` Custom) or via `--effort`;
 `custom` asks for a pass count (1-64, Enter = 5) or takes it from
-`--effort custom=N` / `--passes N`:
+`--effort custom=N` / `--passes N`. **C+V English is exempt**: its timing is
+deterministic (one pass, no corpus scan, no scoring), so the effort prompt is
+skipped and `--effort` / `--passes` / `--corpus` have no effect on it:
 
 - **`low`** — one classic base pass. No corpus scan and no scoring; timing and
   entry layout are identical to the previous otogen behaviour (the only text
@@ -516,7 +573,7 @@ comments:
 ```powershell
 # Rust (requires Rust MSVC; tested with Rust 1.100.1)
 cd rust-resampler
-cargo test            # 62 unit tests (parser, FFT, flags, OLA, .rsr cache, otogen, effort/learner, CP932 codec, kana sequences, mora/naming tables, extended rows, breath aliases, ...)
+cargo test            # 67 unit tests (parser, FFT, flags, OLA, .rsr cache, otogen, effort/learner, CP932 codec, kana sequences, mora/naming tables, extended rows, breath aliases, C+V English stems/alias plans/detection, ...)
 cargo build --release # target\release\moresampler-rs.exe
 .\target\release\moresampler-rs.exe --selftest
 ```
@@ -534,7 +591,8 @@ included, and there is no C source or CMake build here.
 | `src/args.rs` | UTAU-style argument parsing, note names (C4, Db4, A#3, F#1...), Hz pitch, pitch-bend decoding (`#n#`, `A+`, `B/`, `-`...) |
 | `src/flags.rs` | Flag table compatible with `flag.c` (g, t, Y, e, b, A, P, u, Mt, Mb, Md, Mm, Ms, ME, Mo, Mr, MC, MG, MD, _m, Me, _f, _o, _s, Mp) + OpenUtau `B`/`H` + meta flags `M<n>` |
 | `src/config.rs` | Loads `moreconfig.txt` next to the executable (global) and in the voicebank directory |
-| `src/otogen.rs` | Native Rust otogen: CV/VCV/CVVC, naming, encoding and effort prompts, recursive WAV scan, `index.csv` parsing, timing analysis, effort levels (`low`/`default`/`high`/`custom`), multi-pass rendering and scoring, output encoding (UTF-8/Shift_JIS/auto), backup, drag-and-drop message box |
+| `src/otogen.rs` | Native Rust otogen: CV/VCV/CVVC + C+V English, naming, encoding and effort prompts, recursive WAV scan, `index.csv` parsing, timing analysis, effort levels (`low`/`default`/`high`/`custom`), multi-pass rendering and scoring, C+V deterministic single-pass timing, output encoding (UTF-8/Shift_JIS/auto), backup, drag-and-drop message box |
+| `src/otogen_english.rs` | C+V English (ARPAbet) stems: recording-shape parser (`C-V-C` takes, `_sil_` splits, vowels, r-colored vowels, diphthongs, blends, breath extras), phonemizer alias plans (`- C`/`C`/`C -`, `_C`, `- V`/`V`/`V -`, `V-` tails, `V C` + compact `ar`/`aen` families) and strong/weak bank detection score |
 | `src/otogen_learn.rs` | Read-only OpenUtau `Singers` corpus learner: recursive `oto.ini` reader (UTF-8/UTF-16/CP932), alias classification, per-bank medians, dedupe, aggregate timing priors |
 | `src/otogen_mora.rs` | 260-entry Japanese mora table and helpers: hiragana/katakana/romaji/Kunrei conversion, extended glide rows, VCV/CVVC token parsing, separator and pure-kana mora sequence splitting |
 | `src/cp932.rs` | Zero-dependency Shift_JIS / Windows-31J (CP932) codec: strict encode/decode with a full generated lookup table (half-width katakana, NEC/IBM extensions) |
@@ -677,13 +735,28 @@ included, and there is no C source or CMake build here.
   `--type auto` VCV prompt and rewrite backup (`.bak`); `--effort low`
   remains byte-identical to classic output (SHA-256 prefix
   `373ed44d738de340`).
-- **Tests**: `cargo test` 62/62 pass; `--selftest` passes; the 33-flag probe
+- **C+V English (ARPAbet) otogen (v1.3)**: unit tests cover stem parsing,
+  alias plans against the public OpenUtau EN C+V reference shapes (stopped
+  vs continuous consonants, `_C`/`_Cy`, diphthongs incl. `ea`, standalone
+  r-colored vowels, compact `ar`/`aen`/`aem` families, unknown/breath stems)
+  and the strong/weak detection score (English banks vs romaji/Japanese
+  banks vs sparse banks with a `C+V`/`english` folder hint). The end-to-end
+  probe builds a synthetic C+V English bank (takes, extended takes, vowels,
+  r-colored vowels, `ea`, blends, `br`, `n`) and verifies 109 required
+  aliases, valid timing fields, auto-detection, `--yes` keeping C+V English,
+  interactive choice `4` / Enter accepting the detected type, the skipped
+  naming and effort prompts, `aliases: ARPAbet` / deterministic timing in the
+  summary, `q` cancel and EOF safety, backup of an existing `oto.ini`, and no
+  `_2` renames in the output. Japanese banks remain untouched (the `--type`
+  spelling set includes `c+v`, `cpv`, `cv+`, `cveng`, `cven`, `cv-english`,
+  `c+v-english`, `english-cv`, `4`).
+- **Tests**: `cargo test` 67/67 pass; `--selftest` passes; the 33-flag probe
   against the C core reports 31/31 flag cases OK; native otogen end-to-end
-  checks cover CV/VCV/CVVC rendering, multi-mora sequence parsing/timing
-  (separator and pure-kana forms), bank-type and script auto-detection,
-  alias naming choices 1–5, Katakana and Kunrei detection, the encoding and
-  effort prompts, output encoding behaviour, prompt selection through piped
-  stdin, cancel/EOF safety,
+  checks cover CV/VCV/CVVC/C+V English rendering, multi-mora sequence
+  parsing/timing (separator and pure-kana forms), bank-type and script
+  auto-detection, alias naming choices 1–5, Katakana and Kunrei detection,
+  the encoding and effort prompts, C+V prompt skipping, output encoding
+  behaviour, prompt selection through piped stdin, cancel/EOF safety,
   recursive WAV scanning, `index.csv` aliases, unrelated-file skipping,
   `oto.ini.bak` backup, `--update`/`--suffix`, corrupt/missing entry handling,
   and the no-companion-core error path for wavtool/LLSM.
@@ -711,10 +784,15 @@ included, and there is no C source or CMake build here.
   onset) and expands Japanese mora aliases from filename stems / `index.csv`.
   It does not reproduce the original C core's HSMM/G2P forced alignment, so
   timing values are estimates (continuous recordings are split by uniform
-  beats snapped to RMS dips) and non-Japanese aliases receive base entries
-  only. English banks are passed through without VCV/CVVC expansion.
-  Auto-detection is heuristic and only suggests the bank type/script; the
-  user still selects CV, VCV or CVVC before anything is written.
+  beats snapped to RMS dips); other non-Japanese aliases receive base entries
+  only. C+V English banks are rendered with their phonemizer alias shapes
+  (`- C`/`C`/`C -`, `_C`, `- V`/`V`/`V -`, `V-`, `V C`, compact `ar`/`aen`
+  families) and deterministic category-proportion timing estimated from the
+  measured envelope, voiced onset and final-consonant position; the optional
+  `oo`/`ux` extras from the reference bank are not emitted, and effort levels
+  / corpus learning do not apply. Auto-detection is heuristic and only
+  suggests the bank type/script; the user still selects CV, VCV, CVVC or C+V
+  before anything is written (or passes `--yes` / `--type`).
 - Wavtool and LLSM data-pack synthesis still require an optional separately
   supplied `moresampler-c.exe`; otogen, resampler, and diagnostics do not.
 - No C/C++ source or binary component is included in this repository; the

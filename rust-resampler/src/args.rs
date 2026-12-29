@@ -76,23 +76,23 @@ pub fn usage_text() -> &'static str {
            present (wav_file,alias[,alias...]), ignores unrelated files, backs\n\
            up an existing oto.ini to oto.ini.bak and writes oto.ini.\n\
            Otogen auto-detects the likely bank type and alias script, then\n\
-           asks you to choose CV, VCV or CVVC and alias naming before\n\
+           asks for CV / VCV / CVVC / C+V English and alias naming before\n\
            rendering oto.ini. Naming choices: 1) Romaji, 2) Hiragana,\n\
            3) Katakana, 4) RMJ+HRNG (Romaji+Hiragana),\n\
-           5) RMJ_HRNG+KTNK (Romaji+Hiragana+Katakana).\n\
+           5) RMJ_HRNG+KTNK (3 scripts). C+V English: ARPAbet, only encoding asked.\n\
            Multi-mora names separated by \"-\", \"_\" or \"/\" are split into\n\
            moras and rendered as CV, VCV or CVVC sequence entries.\n\
            Otogen options (all optional; explicit flags skip the question):\n\
-             --type cv|vcv|cvvc|auto   render without asking; auto asks\n\
+             --type cv|vcv|cvvc|c+v|auto   render without asking; auto asks\n\
              --format auto|romaji|hiragana|katakana|kunrei|english|\n\
                       romaji_hiragana|romaji_hiragana_katakana|all|1|2|3\n\
                                        alias naming / script (1/2/3 = legacy\n\
                                        hiragana/romaji/english; kunrei =\n\
-                                       Kunrei-shiki romaji si/ti/tu/hu/...)\n\
+                                       Kunrei-shiki romaji; ignored for C+V English)\n\
              --naming 1|2|3|4|5|auto   naming choice (same as prompt):\n\
                                        1 Romaji, 2 Hiragana, 3 Katakana,\n\
                                        4 Romaji+Hiragana, 5 all three\n\
-             --yes, -y                 do not ask; use CV and safe defaults\n\
+             --yes, -y                 skip prompts; CV defaults (C+V stays C+V)\n\
              --overwrite | --update    replace oto.ini or keep unrelated entries\n\
              --vcv [1..15] | --no-vcv  VCV aliases and style (1-7 classic,\n\
                                        8 Katakana, 9 Kata+Phon, 10 Hira+Kata,\n\
@@ -103,16 +103,16 @@ pub fn usage_text() -> &'static str {
                                        7 Hira+Kata+Roma+Phon, 8 Kata+Roma+Phon)\n\
              --vcv-alias N | --cvvc-alias N   style when combining both sets\n\
              --exclude | --no-exclude  omit phoneme aliases when other forms exist\n\
-             --rename | --no-rename    rename duplicate aliases automatically\n\
+             --rename | --no-rename    rename duplicates (C+V drops them)\n\
              --suffix TEXT             suffix appended to every alias\n\
              --effort low|default|high|custom\n\
-                                       otogen effort level (asked in menu if\n\
-                                       omitted): low = 1 base pass, default = 3,\n\
+                                       otogen effort level (asked if omitted; not\n\
+                                       for C+V English): low = 1 pass, default = 3,\n\
                                        high = 7, custom = choose pass count\n\
              --passes N                pass count for custom effort (1-64)\n\
              --corpus DIR              read-only oto.ini corpus root\n\
              --no-corpus               disable corpus learning\n\
-             --help, -h                show otogen help\n\
+             --help, -h                show full otogen help\n\
        moresampler-rs <file.llsm>\n\
            Synthesize an LLSM/LMIX data pack to output.wav (delegated).\n\
      \n\

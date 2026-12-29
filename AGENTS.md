@@ -16,12 +16,14 @@ All commands run inside `rust-resampler/`:
 
 - Build release binary: `cargo build --release`
   → `rust-resampler/target/release/moresampler-rs.exe`
-- Run all tests: `cargo test` (62 tests)
+- Run all tests: `cargo test` (67 tests)
 - DSP self-test: `cargo run --release -- --selftest`
 - Print version: `cargo run --release -- --version`
 - Otogen on a voicebank: `cargo run --release -- --otogen <voicebank_dir>`
-  (add `--type cv|vcv|cvvc`, `--encoding utf-8|shift_jis|auto`,
-  `--effort low|default|high|custom=N`, `--passes N`, `--yes` as needed)
+  (add `--type cv|vcv|cvvc|c+v`, `--encoding utf-8|shift_jis|auto`,
+  `--effort low|default|high|custom=N`, `--passes N`, `--yes` as needed;
+  C+V English is auto-detected, always ARPAbet + deterministic single pass,
+  skips the naming/effort prompts and never scans the corpus)
 
 ## Source map
 
@@ -37,6 +39,7 @@ All commands run inside `rust-resampler/`:
 | `rust-resampler/src/config.rs` | `moreconfig.txt` support |
 | `rust-resampler/src/otogen.rs` | Native otogen: prompts, WAV scan, timing analysis, encoding, effort levels |
 | `rust-resampler/src/otogen_mora.rs` | 260-entry Japanese mora table: kana/romaji conversion, extended rows, mora sequence splitting |
+| `rust-resampler/src/otogen_english.rs` | C+V English (ARPAbet) stem parser, alias plans, strong/weak bank detection score |
 | `rust-resampler/src/otogen_learn.rs` | Read-only timing priors from the OpenUtau Singers corpus |
 | `rust-resampler/src/cp932.rs` | Built-in Shift_JIS / Windows-31J (CP932) codec |
 | `rust-resampler/tools/compare.py` | A/B comparison helper for rendered samples |
@@ -53,7 +56,8 @@ All commands run inside `rust-resampler/`:
   (`analyze_classic` is the frozen classic path used by low effort).
 - **Read-only learning**: otogen corpus learning must never write inside the
   OpenUtau `Singers` folder (or any corpus root); it only reads `oto.ini`
-  files.
+  files. C+V English never scans the corpus and ignores effort levels (one
+  deterministic pass), and its duplicate aliases are dropped, never renamed.
 - **Encoding safety**: writing `oto.ini` in Shift_JIS must fail cleanly when
   a character cannot be encoded in CP932 — no partial write, keep the old
   `oto.ini` and its `.bak` untouched.
