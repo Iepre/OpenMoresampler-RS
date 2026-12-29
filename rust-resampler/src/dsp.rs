@@ -726,6 +726,9 @@ pub(crate) fn pitchbend_cents(args: &ResamplerArgs, t: f64) -> f32 {
 // ---------------------------------------------------------------------------
 
 struct SynthContext<'a> {
+    /// Kept for parity with the C synthesis context (used by the source
+    /// inspection and candidate-search paths).
+    #[allow(dead_code)]
     x: &'a [f32],
     fs: u32,
     analysis: &'a Analysis,
@@ -733,7 +736,9 @@ struct SynthContext<'a> {
     flags: &'a Flags,
     map: &'a TimeMap,
     note_hz: f64,
+    #[allow(dead_code)]
     formant: f32,
+    #[allow(dead_code)]
     marks: &'a [f64],
     /// Per-frame log-frequency jitter for the `Mp` flag (natural log).
     jitter: &'a [f32],
@@ -1079,6 +1084,7 @@ pub struct SynthResult {
     /// Unvoiced component (consonants / breath), length `active_len`.
     pub noise: Vec<f32>,
     pub voiced_grains: usize,
+    #[allow(dead_code)]
     pub total_grains: usize,
     pub active_len: usize,
     pub fs: u32,
@@ -1222,7 +1228,7 @@ pub fn apply_gain(
     if res.samples.is_empty() {
         return;
     }
-    let mut gain = 1.0f32;
+    let gain: f32;
     if cfg.synthesis_utau_style_normalization != 0 {
         // Measure the peak from the voiced component only (mirroring C
         // `lmix_normalize_data`, which synthesizes the strongest voiced frame's

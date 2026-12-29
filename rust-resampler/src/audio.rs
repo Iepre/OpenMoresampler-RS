@@ -10,16 +10,6 @@ pub struct AudioData {
     pub samples: Vec<f32>, // mono, nominally in [-1, 1]
 }
 
-impl AudioData {
-    pub fn duration_sec(&self) -> f64 {
-        if self.sample_rate == 0 {
-            0.0
-        } else {
-            self.samples.len() as f64 / self.sample_rate as f64
-        }
-    }
-}
-
 fn rd_u16_le(b: &[u8], o: usize) -> Option<u16> {
     b.get(o..o + 2)
         .map(|s| u16::from_le_bytes([s[0], s[1]]))

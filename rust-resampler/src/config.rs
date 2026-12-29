@@ -156,39 +156,4 @@ impl Config {
         }
     }
 
-    pub fn load_global_and_voice(&mut self, exe_dir: &Path, input_path: &Path) {
-        self.load_file(&exe_dir.join("moreconfig.txt"), true);
-        if let Some(parent) = input_path.parent() {
-            // Avoid loading the same global file twice.
-            let vc = parent.join("moreconfig.txt");
-            if vc != exe_dir.join("moreconfig.txt") {
-                self.load_file(&vc, false);
-            }
-        }
-    }
-
-    pub fn output_sampling_rate_i32(&self) -> i32 {
-        self.output_sampling_rate as i32
-    }
-}
-
-/// Infer an average F0 from a voicebank folder name like "C4" or "foo_A3".
-pub fn f0_from_dirname(path: &Path) -> Option<f64> {
-    let parent = path.parent()?;
-    let name = parent.file_name()?.to_string_lossy();
-    let name = name.as_ref();
-    if let Some(f) = crate::args::pitch_to_hz(name) {
-        // Only accept actual note names here (not a numeric frequency).
-        if crate::args::midi_from_note(name).is_some() {
-            return Some(f);
-        }
-    }
-    for part in name.split('_') {
-        if crate::args::midi_from_note(part).is_some() {
-            if let Some(f) = crate::args::pitch_to_hz(part) {
-                return Some(f);
-            }
-        }
-    }
-    None
 }

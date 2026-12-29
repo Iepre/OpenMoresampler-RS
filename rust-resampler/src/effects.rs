@@ -469,11 +469,11 @@ fn hz_to_mel(f: f64) -> f64 {
 /// Average magnitude spectrum of `x` (Hann STFT, smoothed across frequency,
 /// RMS-normalised to 1 across bins). Used to give generated aspiration noise
 /// the formant colour of the voiced material instead of a flat hiss.
-fn average_magnitude_spectrum(x: &[f32], fs: u32) -> Vec<f32> {
+fn average_magnitude_spectrum(x: &[f32], _fs: u32) -> Vec<f32> {
     let nfft = 1024usize;
     let hop = nfft / 2;
     let n = x.len();
-    let mut nbin = nfft / 2 + 1;
+    let nbin = nfft / 2 + 1;
     let mut acc = vec![0.0f64; nbin];
     if n == 0 {
         return vec![1.0; nbin];
@@ -727,8 +727,6 @@ pub fn apply_pre_effects(
         return;
     }
     let fs_f = fs as f32;
-    let note_hz_f = note_hz as f32;
-
     // ---- Voiced component: Mt, Mo, Mr, Mm, ME ----
     let voiced_spectral = flags.mt != 0.0
         || flags.mo != 0.0
@@ -1297,8 +1295,6 @@ mod tests {
 
     #[test]
     fn flag_pitch_and_meta_parsing() {
-        let fs = 44100;
-        let x = input_vowel(fs);
         let mk = |v: &[&str]| -> Vec<OsString> { v.iter().map(OsString::from).collect() };
         let argv = mk(&[
             "in.wav", "out.wav", "A4", "100", "g0t100_s1.2B80H20", "0", "300", "150", "50",

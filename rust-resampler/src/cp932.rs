@@ -1011,6 +1011,7 @@ pub fn can_encode_char(ch: char) -> bool {
 }
 
 /// True when every character of `text` is representable in CP932.
+#[cfg(test)]
 pub fn can_encode(text: &str) -> bool {
     text.chars().all(can_encode_char)
 }

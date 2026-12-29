@@ -1,9 +1,14 @@
-//! moresampler-rs: native 64-bit UTAU / OpenUtau resampler + native otogen.
+//! moresampler-rs: native 64-bit UTAU / OpenUtau resampler, wavtool + native
+//! otogen.
 //!
 //! Classic invocation (same as Moresampler / UTAU resamplers):
 //!   moresampler-rs <in.wav> <out.wav> <pitch> <velocity> [flags]
 //!                 [offset_ms] [length_ms] [consonant_ms] [cutoff_ms]
 //!                 [volume] [modulation] [!tempo] [pitchbend]
+//!
+//! Wavtool invocation (phrase assembly, chain-call or presamp-style):
+//!   moresampler-rs <out.wav> <in.wav> <offset_ms> <length_expr>
+//!                 [p1 p2 p3 v1 v2 v3 v4 overlap [p4 [p5 [v5]]]] [LAST_NOTE]
 //!
 //! otogen invocation (automatic oto.ini generation):
 //!   moresampler-rs <voicebank_dir> [otogen options]
@@ -14,7 +19,8 @@
 //! never references or initializes any otogen code or corpus state. otogen is
 //! kept in its own cold modules (`otogen`, `otogen_mora`, `otogen_english`,
 //! `otogen_learn`) so
-//! adding features there cannot slow down ordinary resampler calls.
+//! adding features there cannot slow down ordinary resampler calls. The
+//! native wavtool lives in `wavtool`.
 
 mod args;
 mod audio;
@@ -28,6 +34,7 @@ mod otogen_english;
 mod otogen_learn;
 mod otogen_mora;
 mod resampler;
+mod wavtool;
 
 use std::ffi::OsString;
 use std::path::Path;
@@ -104,7 +111,7 @@ fn main() -> ExitCode {
     }
 
     if resampler::is_wavtool_call(&argv) {
-        return resampler::delegate_to_core(&argv, "wavtool");
+        return wavtool::run_wavtool(&argv);
     }
     resampler::run_resampler(&argv)
 }

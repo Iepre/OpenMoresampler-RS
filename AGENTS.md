@@ -6,9 +6,9 @@ repository. Claude Code users: the same guidance applies (see `CLAUDE.md`).
 ## Project
 
 OpenMoresampler-RS (`moresampler-rs`) is a native 64-bit UTAU / OpenUtau
-resampler and automatic `oto.ini` generator (otogen) written in Rust with
-zero crate dependencies. This repository contains only the Rust source; the
-legacy C core and other helper binaries are not part of it.
+resampler, wavtool and automatic `oto.ini` generator (otogen) written in Rust
+with zero crate dependencies. This repository contains only the Rust source;
+the legacy C core and other helper binaries are not part of it.
 
 ## Commands
 
@@ -16,7 +16,8 @@ All commands run inside `rust-resampler/`:
 
 - Build release binary: `cargo build --release`
   → `rust-resampler/target/release/moresampler-rs.exe`
-- Run all tests: `cargo test` (67 tests)
+- Run all tests: `cargo test` (77 tests)
+- Run end-to-end probes: `python tests/probes/run_probes.py`
 - DSP self-test: `cargo run --release -- --selftest`
 - Print version: `cargo run --release -- --version`
 - Otogen on a voicebank: `cargo run --release -- --otogen <voicebank_dir>`
@@ -29,9 +30,10 @@ All commands run inside `rust-resampler/`:
 
 | Path | Role |
 |---|---|
-| `rust-resampler/src/main.rs` | Entry point and mode dispatcher (resampler / otogen / wavtool / llsm) |
+| `rust-resampler/src/main.rs` | Entry point and mode dispatcher (resampler / wavtool / otogen / llsm) |
 | `rust-resampler/src/args.rs` | Argument parsing for all modes |
 | `rust-resampler/src/resampler.rs` | Resampler mode: sample render pipeline, `.rsr` analysis cache load/save |
+| `rust-resampler/src/wavtool.rs` | Native wavtool: chain-call phrase index, envelopes, `temp.bat` last-note detection, presamp-style mixing |
 | `rust-resampler/src/flags.rs` | UTAU flag parsing (33 standard + OpenUtau expression flags) |
 | `rust-resampler/src/dsp.rs` | YIN F0 analysis + clarity, time mapping, TD-PSOLA synthesis, formant/gender warp, `.rsr` cache format |
 | `rust-resampler/src/effects.rs` | Flag effect implementations (breathiness, low-pass, tension, ...) |
@@ -42,6 +44,7 @@ All commands run inside `rust-resampler/`:
 | `rust-resampler/src/otogen_english.rs` | C+V English (ARPAbet) stem parser, alias plans, strong/weak bank detection score |
 | `rust-resampler/src/otogen_learn.rs` | Read-only timing priors from the OpenUtau Singers corpus |
 | `rust-resampler/src/cp932.rs` | Built-in Shift_JIS / Windows-31J (CP932) codec |
+| `rust-resampler/tests/probes/` | End-to-end probes (classic identity, wavtool, C+V English, otogen, `.rsr` cache) |
 | `rust-resampler/tools/compare.py` | A/B comparison helper for rendered samples |
 
 ## Conventions
@@ -66,6 +69,11 @@ All commands run inside `rust-resampler/`:
   It must never change rendered audio, must be written atomically with a
   unique temp file, must fail silently on read-only folders, and `_f` bypasses
   both reading and writing it.
+- **Wavtool contract**: native wavtool mirrors `wavtool.c` argument parsing
+  (including `LAST_NOTE` slot resets and `dur@tempo+corr` lengths), stores the
+  chain index with the `OMRSWT01` magic at the output path, mixes overlapping
+  notes additively (no LMIX spectral crossfade), treats `R.wav` as silence
+  and never requires a companion C core.
 - Release profile: `opt-level 3`, fat LTO, 1 codegen unit, `panic = "abort"`,
   stripped binary.
 
@@ -73,6 +81,7 @@ All commands run inside `rust-resampler/`:
 
 1. `cargo test` — all tests must pass.
 2. `cargo build --release`, then run `moresampler-rs.exe --selftest`.
-3. Bump `version` in `rust-resampler/Cargo.toml`.
-4. Update `CHANGELOG.md`.
-5. Tag the release and upload `moresampler-rs.exe` as the release asset.
+3. `python tests/probes/run_probes.py` — all probes must pass.
+4. Bump `version` in `rust-resampler/Cargo.toml`.
+5. Update `CHANGELOG.md`.
+6. Tag the release and upload `moresampler-rs.exe` as the release asset.

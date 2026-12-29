@@ -1,5 +1,56 @@
 # Changelog
 
+## v1.4.0 — December 2026 (Native wavtool, deterministic C+V, E2E probes)
+
+### New features
+
+- **Native Rust wavtool** — `moresampler-rs.exe` now implements phrase
+  assembly in Rust (`src/wavtool.rs`), so OpenUtau / UTAU phrase rendering no
+  longer needs the companion C core. The new mode mirrors OpenMoresampler's
+  `wavtool.c` argument parser: plain millisecond lengths and
+  `dur@tempo+corr` expressions, the UTAU envelope
+  (`p1 p2 p3 v1 v2 v3 v4 overlap p4 p5 v5`, piecewise linear with `100` =
+  unity, clamped at silence) and `LAST_NOTE` occupying any final parameter
+  slot to reset that parameter to its default. Chain-call phrases store a
+  compact `OMRSWT01` per-note index in the output path and render the whole
+  phrase on `LAST_NOTE` or when the input matches the last `@set temp=` line
+  of `temp.bat` (quoted, unquoted and Shift_JIS paths supported);
+  presamp-style calls (`xxout.wav` → `out.wav`) accumulate directly into the
+  output WAV. Rest inputs named `R.wav` advance time silently; other inputs
+  are resampled to the configured output rate and mixed additively with
+  overlap, and the final mono WAV uses the global `moreconfig.txt` sampling
+  rate and bit depth. Unreadable chain inputs are skipped with a warning, and
+  `moreconfig.txt` remains the only configuration needed.
+- **End-to-end probes in the repository** — `rust-resampler/tests/probes/`
+  now contains `classic_identity.py`, `wavtool_e2e.py`, `cv_english_e2e.py`,
+  `otogen_e2e.py`, `rsr_cache_probe.py` and the `run_probes.py` runner.
+  `classic_identity.py` locks the synthetic-bank low-effort golden SHA-256
+  (`1e262ab425147e02410c5399dbb5c549fb7533490f0f6ffde51fcb768f5264f3`,
+  identical in v1.3.0 and v1.4.0), checks `--effort low`, `--effort custom=1`
+  and `--passes 1` are byte-identical, and checks resampler determinism,
+  `nul` analysis-only calls and `--selftest`.
+
+### Fixes
+
+- **C+V English determinism** — otogen now always uses the classic YIN F0
+  analysis for `CvEnglish` banks, regardless of `--effort`, so `low`,
+  `default`, `high` and `custom` (and `--no-corpus` / corpus runs) produce
+  byte-identical C+V `oto.ini` output, matching the documented deterministic
+  single-pass contract. A new unit test runs six effort/corpus combinations
+  over a synthetic C+V bank and asserts identical output and one pass.
+
+### Enhancements
+
+- **Zero compiler warnings** — removed dead helpers and fields, redundant
+  bindings and an unreachable match pattern, and documented the deliberately
+  retained C-parity fields with `#[allow(dead_code)]` where they mirror
+  OpenMoresampler state; `cargo test` now builds with no warnings.
+- **77 unit tests** (up from 67 in v1.3.0), adding ten wavtool tests (argument
+  and `LAST_NOTE` slot parsing, tempo lengths, envelope interpolation, chain
+  index round-trip and two-note overlap mixing, rests, presamp accumulation,
+  `temp.bat` detection for quoted/unquoted/Shift_JIS paths) and the C+V
+  determinism test.
+
 ## v1.3.0 — December 2026 (Analysis cache, broader otogen coverage, C+V English)
 
 ### New features

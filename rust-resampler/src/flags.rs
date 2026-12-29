@@ -29,6 +29,7 @@ pub const FLG_MD2: usize = 18; // "MD" (distortion)
 pub const FLG__M: usize = 19;
 pub const FLG_ME2: usize = 20; // "Me" (extension method 2)
 pub const FLG__F: usize = 21;
+#[allow(dead_code)]
 pub const FLG__O: usize = 22;
 pub const FLG__S: usize = 23;
 pub const FLG_MP: usize = 24;
@@ -203,14 +204,20 @@ pub fn parse_flags(table: &mut FlagTable, src: &str, meta: &HashMap<i32, FlagTab
 /// Fully decoded and clamped flag values, mirroring `resampler_args`.
 #[derive(Clone, Debug)]
 pub struct Flags {
+    /// Original flag string, kept for diagnostics.
+    #[allow(dead_code)]
     pub raw: String,
     pub g: f32,
     pub t: f32,
+    /// C `y` flag (pitch-correction strength); retained for parity.
+    #[allow(dead_code)]
     pub y: f32,
     pub e: i32,
     pub b: f32,
     pub a: f32,
     pub p: f32,
+    /// C `u` flag (unvoiced consonant handling); retained for parity.
+    #[allow(dead_code)]
     pub u: bool,
     pub mt: f32,
     pub mb: f32,

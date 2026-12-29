@@ -1,26 +1,27 @@
-# moresampler-rs (native 64-bit Rust resampler)
+# moresampler-rs (native 64-bit Rust resampler, wavtool, otogen)
 
-`moresampler-rs.exe` is a native 64-bit UTAU / OpenUtau resampler written in
-Rust. It has no crate dependencies and no compiler is required at runtime.
-The **moresampler-rs v1** release distributes only this Rust executable
-(`moresampler-rs.exe`); the C build and other helper binaries are not part of
-the release.
+`moresampler-rs.exe` is a native 64-bit UTAU / OpenUtau resampler and wavtool
+written in Rust, with a native automatic `oto.ini` generator. It has no crate
+dependencies and no compiler is required at runtime. The **moresampler-rs v1**
+release distributes only this Rust executable (`moresampler-rs.exe`); the C
+build and other helper binaries are not part of the release.
 
-`moresampler-rs.exe` also contains a mode dispatcher matching the original
-`detect_mode`: resampler, automatic `oto.ini` generation (native Rust otogen),
-and diagnostic modes run natively in Rust. The remaining modes (wavtool and
-LLSM data-pack synthesis) can be delegated to an optional companion C core
-executable `moresampler-c.exe` if one is placed next to it or pointed to by
-the `MORESAMPLER_CORE` environment variable. That companion is not bundled in
-the moresampler-rs release or this repository (there is no C source tree
-here); supply your own `moresampler-c.exe` if you need those two modes.
+`moresampler-rs.exe` contains a mode dispatcher matching the original
+`detect_mode`: resampler, wavtool, automatic `oto.ini` generation (native Rust
+otogen), and diagnostic modes run natively in Rust. Only LLSM/LMIX data-pack
+synthesis can be delegated to an optional companion C core executable
+`moresampler-c.exe` if one is placed next to it or pointed to by the
+`MORESAMPLER_CORE` environment variable. That companion is not bundled in the
+moresampler-rs release or this repository (there is no C source tree here);
+supply your own `moresampler-c.exe` only if you need `.llsm` data-pack
+synthesis.
 
 ## Installation layout
 
 A minimal OpenUtau / UTAU installation for the Rust resampler is:
 
 - `Documents\OpenUtau\Resamplers\MoresamplerRS\`
-  - `moresampler-rs.exe` — main resampler (Rust engine) + mode dispatcher
+  - `moresampler-rs.exe` — main resampler + wavtool (Rust engine) + mode dispatcher
   - `moreconfig.txt` — optional sample configuration (source file `moreconfig.txt` in this folder; all lines commented = defaults)
 
 The legacy 32-bit `Resamplers\moresampler.exe` is not modified.
@@ -30,7 +31,7 @@ The legacy 32-bit `Resamplers\moresampler.exe` is not modified.
 | Invocation | Mode | Executed by |
 |---|---|---|
 | `moresampler-rs <in.wav> <out.wav> <pitch> <velocity> [flags] [offset_ms] [length_ms] ...` | Resampler | **Rust** (native engine) |
-| `moresampler-rs <out.wav> <in.wav> <offset_ms> <length\|@tempo+corr> <p1> ...` | Wavtool | `moresampler-c.exe` |
+| `moresampler-rs <out.wav> <in.wav> <offset_ms> <length\|@tempo+corr> <p1> ...` | Wavtool: assemble phrases with envelopes and overlap | **Rust** (native engine) |
 | `moresampler-rs <voicebank_dir> [otogen options]` | Otogen: generate `oto.ini` (also drag-and-drop a folder) | **Rust** (native engine) |
 | `moresampler-rs --otogen <dir> [options]` / `moresampler-rs otogen <dir> [options]` | Otogen (explicit forms) | **Rust** (native engine) |
 | `moresampler-rs <file.llsm\|*.llsm.tmp>` | Synthesize data pack → `output.wav` | `moresampler-c.exe` |
@@ -41,6 +42,52 @@ Wavtool detection follows the original `detect_mode` rule: `in != "nul"` and
 optional next argument must be numeric or `LAST_NOTE` so numeric-pitch
 resampler calls stay on the Rust path. A resampler call with `out = nul` is an
 analysis-only call (no file written) and is still handled by Rust.
+
+## Wavtool (native Rust)
+
+`src/wavtool.rs` implements the phrase assembly side of UTAU / OpenUtau
+natively; no companion executable is needed. Arguments follow
+OpenMoresampler's `wavtool.c`:
+
+```text
+moresampler-rs <out.wav> <in.wav> <offset_ms> <length|dur@tempo+corr>
+              [p1 p2 p3 v1 v2 v3 v4 overlap [p4 [p5 [v5]]]] [LAST_NOTE]
+```
+
+- **Length**: plain milliseconds, or `dur@tempo+corr` (`dur` in ticks →
+  `dur * 0.125 / tempo` seconds, plus or minus `corr` milliseconds).
+- **Envelope**: values in percent (`100` = unity); `p*` times in milliseconds
+  are converted to seconds. The piecewise-linear points are `(0, 0)`,
+  `(p1, v1)`, `(p1+p2, v2)`, `(p1+p2+p5, v5)`, `(len-p4-p3, v3)`,
+  `(len-p4, v4)`, `(len, 0)`, with negative gain clamped to silence and gain
+  zero outside `[0, len]`, matching `lmix_apply_envelope`. When fewer than 15
+  arguments are supplied, `v5` defaults to `v2`; `LAST_NOTE` occupying the
+  final (omitted) parameter slot resets that parameter to its default, exactly
+  like the original parser.
+- **Chain-call mode** (`out.wav`, `res-xxxx.wav`, ...): each call appends an
+  entry to a compact `OMRSWT01` binary index stored at the output path,
+  replacing any missing or foreign file. The phrase is rendered when
+  `LAST_NOTE` is passed or when the input matches the last `@set temp=` line
+  in `temp.bat` in the current directory (the UTAU / OpenUtau convention).
+  Placement follows the reference chain rule: note 0 starts at 0, each later
+  note starts at `cursor - overlap` and `cursor = place + length`; the mix is
+  additive and resampled to the configured output rate.
+- **Presamp-style direct mode**: when the input basename without its first two
+  characters equals the output basename (e.g. `xxout.wav` → `out.wav`), each
+  call mixes directly into the output WAV, placing the new note `overlap`
+  seconds before the end of the existing audio.
+- **Rests**: an input named `R.wav` (case-insensitive) advances time without
+  contributing audio and may be missing.
+- **Input/output audio**: inputs may be any WAV/AIFF format readable by
+  `audio.rs` (resampled to the output rate); output is mono at the global
+  `moreconfig.txt` `output-sampling-rate` (clamped 8000–192000 Hz) and
+  `output-bit-depth` (default 16-bit, 44.1 kHz). During chain mixing,
+  unreadable non-rest inputs are skipped with a warning, like the reference
+  tool.
+- **Overlap mixing** is additive in both modes (like wavtool-yawu / presamp);
+  the C core's LMIX chain used a spectral crossfade, which is not reproduced
+  sample-for-sample. Native wavtool works directly on PCM WAV/AIFF input and
+  does not read `.llsm.tmp` data packs.
 
 ## Otogen: automatic `oto.ini` generation (native Rust)
 
@@ -573,10 +620,17 @@ comments:
 ```powershell
 # Rust (requires Rust MSVC; tested with Rust 1.100.1)
 cd rust-resampler
-cargo test            # 67 unit tests (parser, FFT, flags, OLA, .rsr cache, otogen, effort/learner, CP932 codec, kana sequences, mora/naming tables, extended rows, breath aliases, C+V English stems/alias plans/detection, ...)
+cargo test            # 77 unit tests (parser, FFT, flags, OLA, .rsr cache, wavtool, otogen, effort/learner, CP932 codec, kana sequences, mora/naming tables, extended rows, breath aliases, C+V English stems/alias plans/detection, ...)
 cargo build --release # target\release\moresampler-rs.exe
 .\target\release\moresampler-rs.exe --selftest
+# End-to-end probes (Python 3 + the release exe; or --exe PATH)
+python tests\probes\run_probes.py
 ```
+
+The probe suite in `tests/probes/` runs the classic identity check (golden
+low-effort SHA-256 + `low`/`custom=1`/`passes 1` byte identity + DSP
+determinism), the native wavtool E2E, C+V English E2E, otogen E2E, and the
+`.rsr` cache probe.
 
 This repository and release contain only the Rust resampler and its
 documentation. The optional companion C core (`moresampler-c.exe`) is not
@@ -586,8 +640,9 @@ included, and there is no C source or CMake build here.
 
 | File | Contents |
 |---|---|
-| `src/main.rs` | Thin CLI dispatcher: mode routing, C core delegation (`delegate_to_core`), `--help/--version/--selftest`; otogen entry points are `#[cold]` so the resampler hot path stays separate |
+| `src/main.rs` | Thin CLI dispatcher: mode routing, LLSM-only C core delegation (`delegate_to_core`), `--help/--version/--selftest`; otogen entry points are `#[cold]` so the resampler hot path stays separate |
 | `src/resampler.rs` | Resampler pipeline, `.rsr` cache load/save (validated by source length/mtime and settings, bypassed by `_f`), WAV output, `nul` mode, `--selftest`; never references otogen or scans voicebanks/corpus |
+| `src/wavtool.rs` | Native wavtool: argument/envelope parsing (`LAST_NOTE` slot defaults, `@tempo+corr`), `OMRSWT01` chain-call index, `temp.bat` last-note detection, presamp-style direct mixing, `R.wav` rests and mono WAV rendering |
 | `src/args.rs` | UTAU-style argument parsing, note names (C4, Db4, A#3, F#1...), Hz pitch, pitch-bend decoding (`#n#`, `A+`, `B/`, `-`...) |
 | `src/flags.rs` | Flag table compatible with `flag.c` (g, t, Y, e, b, A, P, u, Mt, Mb, Md, Mm, Ms, ME, Mo, Mr, MC, MG, MD, _m, Me, _f, _o, _s, Mp) + OpenUtau `B`/`H` + meta flags `M<n>` |
 | `src/config.rs` | Loads `moreconfig.txt` next to the executable (global) and in the voicebank directory |
@@ -599,6 +654,7 @@ included, and there is no C source or CMake build here.
 | `src/audio.rs` | WAV/AIFF reading and writing, cubic interpolation, sinc resampling |
 | `src/dsp.rs` | YIN F0 analysis (classic + improved cleanup) with periodicity clarity, `.rsr` cache reader/writer (atomic save), time mapping, TD-PSOLA with per-segment polarity lock and sub-sample pitch marks, formant/gender warp, confidence-gated gain/normalisation |
 | `src/effects.rs` | FFT/STFT, biquads, flag effects (`Mt`, `Mo`, `Mr`, `ME`, `Mm`, `Mb`, `MC`, `Md`, `b`, `A`, `Ms`, `MG`, `MD`, `B`, `H`), OLA growl/distortion |
+| `tests/probes/` | End-to-end probes (`classic_identity.py`, `wavtool_e2e.py`, `cv_english_e2e.py`, `otogen_e2e.py`, `rsr_cache_probe.py`) and `run_probes.py` |
 
 ## Comparison results
 
@@ -610,9 +666,19 @@ included, and there is no C source or CMake build here.
   `moresampler.exe` almost exactly for the same real F3 call (same 16384
   samples, max sample difference ~0.00018, envelope correlation 1.000; 0.42 s
   with an existing `.llsm` cache, ~2.4 s on the first run).
-- **C core wavtool**: verified single-note and multi-note chain calls (mixing
-  raw WAV and `.llsm.tmp` data packs), `@tempo+corr` length expressions, and
-  presamp-style calls (append mode, growing the pack across two calls).
+- **Native Rust wavtool (v1.4)**: `tests/probes/wavtool_e2e.py` verifies
+  chain-call phrases with `LAST_NOTE`, chain index storage, multi-note overlap
+  and amplitude sums, `temp.bat` last-note detection, `R.wav` rests,
+  `@tempo+corr` lengths, envelopes (fade-in/sustain/fade-out), presamp-style
+  direct accumulation, 48 kHz stereo 24-bit input conversion, offset
+  handling, argument errors, and feeding a resampler render into wavtool;
+  unit tests additionally cover the `LAST_NOTE` parameter-slot defaults,
+  envelope interpolation, chain index encoding, rests and `temp.bat` parsing
+  (quoted, unquoted and Shift_JIS paths).
+- **C core wavtool (historical reference)**: verified single-note and
+  multi-note chain calls (mixing raw WAV and `.llsm.tmp` data packs),
+  `@tempo+corr` length expressions, and presamp-style calls (append mode,
+  growing the pack across two calls).
 - **C core otogen (reference only; the shipped otogen is native Rust)**:
   generated `oto.ini` for a 20-file test voicebank (romaji, CVVC) in ~5-10 s;
   verified combinations of
@@ -759,7 +825,8 @@ included, and there is no C source or CMake build here.
   behaviour, prompt selection through piped stdin, cancel/EOF safety,
   recursive WAV scanning, `index.csv` aliases, unrelated-file skipping,
   `oto.ini.bak` backup, `--update`/`--suffix`, corrupt/missing entry handling,
-  and the no-companion-core error path for wavtool/LLSM.
+  and the no-companion-core error path for LLSM data-pack synthesis. Native
+  wavtool is covered by its own `wavtool_e2e.py` probe.
 
 ## Limitations
 
@@ -776,9 +843,10 @@ included, and there is no C source or CMake build here.
   `.rsr` analysis cache (no read, no write).
 - The Rust resampler does not read or write `.llsm.tmp` / `.llsm` / `desc.mrq`
   caches. It keeps its own `RSR1` `.rsr` sidecar next to each input WAV
-  (F0 analysis only; not an LLSM spectral data pack). Wavtool still works
-  with the Rust resampler (analyzing the WAV directly, slower than reading a
-  pack).
+  (F0 analysis only; not an LLSM spectral data pack). Native wavtool works
+  directly on the rendered PCM WAV (no data-pack cache; analysis happens on
+  the WAV directly), and overlaps are mixed additively rather than with the C
+  core's spectral crossfade.
 - The `nul` resampler mode writes no file (analysis only).
 - Native Rust otogen is a lightweight analyzer (RMS envelope + YIN voiced
   onset) and expands Japanese mora aliases from filename stems / `index.csv`.
@@ -793,7 +861,8 @@ included, and there is no C source or CMake build here.
   / corpus learning do not apply. Auto-detection is heuristic and only
   suggests the bank type/script; the user still selects CV, VCV, CVVC or C+V
   before anything is written (or passes `--yes` / `--type`).
-- Wavtool and LLSM data-pack synthesis still require an optional separately
-  supplied `moresampler-c.exe`; otogen, resampler, and diagnostics do not.
+- LLSM data-pack synthesis still requires an optional separately supplied
+  `moresampler-c.exe`; resampler, native wavtool, otogen, and diagnostics do
+  not.
 - No C/C++ source or binary component is included in this repository; the
   crate is pure Rust.

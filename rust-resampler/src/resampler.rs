@@ -55,9 +55,9 @@ pub fn is_wavtool_call(argv: &[OsString]) -> bool {
     true
 }
 
-/// Companion executable built from the fixed original C codebase. It handles
-/// the modes that are still delegated (wavtool and LLSM data-pack synthesis);
-/// otogen runs natively in Rust.
+/// Companion executable built by the user from the original C codebase. Only
+/// LLSM/LMIX data-pack synthesis is still delegated to it; resampler, wavtool
+/// and otogen run natively in Rust.
 fn find_core_exe() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("MORESAMPLER_CORE") {
         let p = PathBuf::from(p);

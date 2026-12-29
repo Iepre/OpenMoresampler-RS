@@ -1,10 +1,11 @@
 # OpenMoresampler-RS
 
-**moresampler-rs** is a native 64-bit UTAU / OpenUtau resampler written in Rust.
-It is a standalone, dependency-free executable (`moresampler-rs.exe`) supporting
-the full standard Moresampler flag set plus OpenUtau expression flags.
+**moresampler-rs** is a native 64-bit UTAU / OpenUtau resampler, wavtool and
+automatic `oto.ini` generator written in Rust. It is a standalone,
+dependency-free executable (`moresampler-rs.exe`) supporting the full standard
+Moresampler flag set plus OpenUtau expression flags.
 
-The **moresampler-rs v1** release distributes only the Rust resampler
+The **moresampler-rs v1** release distributes only the Rust executable
 (`moresampler-rs.exe`) and its source code. The legacy C build and other helper
 binaries are not part of this release.
 
@@ -92,9 +93,18 @@ guaranteed to match Moresampler 0.8.4 exactly.
   `oto.ini` (so updates preserve the original format), then follows
   `character.yaml` `text_file_encoding`, then the dominant WAV filename
   script, and finally UTF-8.
+- **Native Rust wavtool**: phrase assembly for UTAU / OpenUtau with the
+  standard `<out.wav> <in.wav> <offset_ms> <length> <envelope...> [LAST_NOTE]`
+  call. Chain-call mode stores a compact per-phrase index in the output path
+  and renders the whole phrase on `LAST_NOTE` or when the input matches the
+  last `@set temp=` line of `temp.bat`; presamp-style calls
+  (`xxout.wav` → `out.wav`) mix directly into the output WAV. It applies UTAU
+  envelopes (`p1 p2 p3 v1 v2 v3 v4 overlap p4 p5 v5`, including `LAST_NOTE` in
+  any final slot), overlap mixing, `@tempo+corr` lengths, `R.wav` rests,
+  sample-rate conversion and mono output at the configured bit depth.
 - Mode dispatcher compatible with the original `detect_mode`: resampler,
-  otogen, and diagnostic modes run natively in Rust; wavtool and LLSM
-  data-pack synthesis are delegated to an optional companion C core executable
+  wavtool, otogen, and diagnostic modes run natively in Rust; only LLSM/LMIX
+  data-pack synthesis is delegated to an optional companion C core executable
   (`moresampler-c.exe` or the `MORESAMPLER_CORE` environment variable) when one
   is supplied separately. The companion, its C source, and its build are not
   part of this repository or the moresampler-rs release.
@@ -113,19 +123,45 @@ cargo build --release
 ```
 
 The release executable is `rust-resampler\target\release\moresampler-rs.exe`.
-Rust MSVC is required to build (tested with Rust 1.100.1).
+Rust MSVC is required to build (tested with Rust 1.100.1). End-to-end probes
+live in `rust-resampler\tests\probes\` and run with:
+
+```powershell
+python rust-resampler\tests\probes\run_probes.py
+```
+
+The probes cover the classic low-effort identity hash, the resampler DSP path
+and `.rsr` cache, otogen end-to-end (CV/VCV/CVVC/C+V English), the native
+wavtool, and the C+V English workflow; they need only Python 3 and the built
+executable.
 
 ## Usage
 
 ### OpenUtau / UTAU
 
-Select `moresampler-rs.exe` as the resampler.
+Select `moresampler-rs.exe` as the resampler and, if your OpenUtau version
+asks for one, as the wavtool. No other file is required.
 
 Resampler argument format:
 
 ```text
 moresampler-rs <input.wav> <output.wav> <pitch> <velocity> [flags] [offset] [length] [consonant] [cutoff] [volume] [modulation] [!tempo] [pitchbend]
 ```
+
+### Wavtool (phrase assembly)
+
+```text
+moresampler-rs <output.wav> <input.wav> <offset_ms> <length|dur@tempo+corr> <p1> <p2> <p3> <v1> <v2> <v3> <v4> <overlap> <p4> [p5 [v5]] [LAST_NOTE]
+```
+
+The native wavtool accepts the same arguments as Moresampler / wavtool-yawu.
+In the usual UTAU/OpenUtau chain-call flow, each note appends to a compact
+index stored in `<output.wav>`; the call marked `LAST_NOTE` (or the input that
+matches the last `@set temp=` line of `temp.bat`) mixes all notes into the
+final mono WAV, applying envelopes, overlap and resampling to the configured
+output rate and bit depth. When the input basename without its first two
+characters equals the output basename (presamp-style, e.g. `xxout.wav` →
+`out.wav`), each call mixes directly into the output WAV instead.
 
 ### Automatic `oto.ini` generation (drag-and-drop or CLI)
 
@@ -232,7 +268,9 @@ moresampler-rs.exe --selftest
 
 | Path | Description |
 | --- | --- |
-| `rust-resampler/src/main.rs` | CLI, mode routing, companion delegation, resampler pipeline, WAV output |
+| `rust-resampler/src/main.rs` | CLI, mode routing, `--help`/`--version`/`--selftest`, companion delegation for LLSM data packs |
+| `rust-resampler/src/resampler.rs` | Resampler pipeline, `.rsr` cache integration, WAV output, `nul` mode, self-test |
+| `rust-resampler/src/wavtool.rs` | Native wavtool: argument/envelope parsing, chain-call index, `temp.bat` last-note detection, presamp-style mixing, phrase rendering |
 | `rust-resampler/src/args.rs` | UTAU/OpenUtau argument and pitch-bend parsing |
 | `rust-resampler/src/flags.rs` | Flag table (Moresampler flags, OpenUtau `B`/`H`, meta flags) |
 | `rust-resampler/src/config.rs` | `moreconfig.txt` loader |
@@ -243,11 +281,13 @@ moresampler-rs.exe --selftest
 | `rust-resampler/src/otogen_english.rs` | C+V English (ARPAbet) stem parser, phonemizer alias plans and strong/weak bank detection score |
 | `rust-resampler/src/otogen_mora.rs` | 260-entry Japanese mora table (incl. extended glide rows): kana/romaji conversion, CVVC/VCV token parsing, and `-`/`_`/`/` + pure-kana mora-sequence parsing |
 | `rust-resampler/src/cp932.rs` | Built-in Shift_JIS / Windows-31J (CP932) codec for `oto.ini` encode/decode |
+| `rust-resampler/tests/probes/` | End-to-end probes (`classic_identity.py`, wavtool, C+V English, otogen, `.rsr` cache) and `run_probes.py` |
 | `rust-resampler/README.md` | Full English documentation |
 | `rust-resampler/moreconfig.txt` | Sample configuration file (all lines commented = defaults) |
 
-This repository contains only the Rust resampler crate and its documentation.
-There is no C source tree or C build in this repository or release.
+This repository contains only the Rust crate, its tests/probes and
+documentation. There is no C source tree or C build in this repository or
+release.
 
 ## Known limitations
 
@@ -258,9 +298,13 @@ There is no C source tree or C build in this repository or release.
   next to each input WAV (validated by sample rate, hop, F0 range, source
   length and mtime; stale/corrupt files are rebuilt; read-only folders are
   handled gracefully; `_f` disables cache reads and writes).
-- Wavtool and LLSM data-pack synthesis require an optional separately supplied
-  companion C core (`moresampler-c.exe`) and return an error if it is not
-  available. Resampler, otogen, and diagnostics are fully native Rust.
+- LLSM/LMIX data-pack synthesis (`<file.llsm>` / `<file.llsm.tmp>`) requires an
+  optional separately supplied companion C core (`moresampler-c.exe`) and
+  returns an error if it is not available. Resampler, native wavtool, otogen,
+  and diagnostics are fully native Rust and work directly on PCM WAV files.
+- The native wavtool mixes overlapping notes additively (like
+  wavtool-yawu / presamp) rather than with the C core's LMIX spectral
+  crossfade; it does not read or write `.llsm.tmp` data packs.
 - Native otogen uses a lightweight RMS/YIN timing analysis plus
   filename/`index.csv` Japanese mora expansion; it does not replicate the
   original C core's HSMM/G2P forced alignment, so other non-Japanese aliases

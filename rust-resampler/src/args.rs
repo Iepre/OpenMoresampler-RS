@@ -19,7 +19,6 @@ pub struct ResamplerArgs {
     pub out_path: PathBuf,
     pub pitch: String,
     pub velocity: f32,
-    pub flags_str: String,
     pub flags: Flags,
 
     /// Region offset in seconds.
@@ -45,13 +44,12 @@ pub struct ResamplerArgs {
 #[derive(Debug)]
 pub enum ArgError {
     Usage(String),
-    Invalid(String),
 }
 
 impl std::fmt::Display for ArgError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ArgError::Usage(s) | ArgError::Invalid(s) => write!(f, "{}", s),
+            ArgError::Usage(s) => write!(f, "{}", s),
         }
     }
 }
@@ -66,7 +64,10 @@ pub fn usage_text() -> &'static str {
            Resampler mode (uses the native Rust DSP engine).\n\
        moresampler-rs <out.wav> <in.wav> <offset_ms> <length_expr> <p1> <p2> <p3>\n\
                      <v1> <v2> <v3> <v4> <overlap> <p4> [p5 v5] [LAST_NOTE]\n\
-           Wavtool mode (delegated to companion moresampler-c.exe).\n\
+           Wavtool mode (native Rust): UTAU/OpenUtau chain-call phrases with\n\
+           envelope and overlap mixing, or presamp-style direct accumulation\n\
+           when the input name without its first two characters equals the\n\
+           output name. Renders on LAST_NOTE or the last temp.bat note.\n\
        moresampler-rs <voicebank_dir> [otogen options]\n\
        moresampler-rs --otogen <voicebank_dir> [otogen options]\n\
        moresampler-rs otogen <voicebank_dir> [otogen options]\n\
@@ -114,7 +115,8 @@ pub fn usage_text() -> &'static str {
              --no-corpus               disable corpus learning\n\
              --help, -h                show full otogen help\n\
        moresampler-rs <file.llsm>\n\
-           Synthesize an LLSM/LMIX data pack to output.wav (delegated).\n\
+           Synthesize an LLSM/LMIX data pack to output.wav (delegated to an\n\
+           optional companion moresampler-c.exe, not bundled).\n\
      \n\
      Standard resampler flags: g t Y e b A P u Mt Mb Md Mm Ms ME Mo Mr MC MG\n\
        MD _m Me _f _o _s Mp M<n>, plus OpenUtau expression flags B (breathiness)\n\
@@ -265,11 +267,6 @@ fn parse_f32_arg(args: &[OsString], idx: usize, default: f32) -> f32 {
     s.parse::<f32>().unwrap_or(default)
 }
 
-/// True when the invocation looks like a classic resampler call.
-pub fn is_resampler_invocation(args: &[OsString]) -> bool {
-    args.len() >= 5
-}
-
 pub fn parse_resampler_args(
     argv: &[OsString],
     meta: &HashMap<i32, FlagTable>,
@@ -291,10 +288,9 @@ pub fn parse_resampler_args(
         s.eq_ignore_ascii_case("nul") || s.is_empty()
     };
 
-    let mut flags_str = String::new();
     let mut flags = Flags::default();
     if argv.len() > 4 {
-        flags_str = arg_to_string(&argv[4]);
+        let flags_str = arg_to_string(&argv[4]);
         let mut table = FlagTable::default();
         parse_flags(&mut table, &flags_str, meta);
         flags = Flags::from_table(&table, &flags_str);
@@ -364,7 +360,6 @@ pub fn parse_resampler_args(
         out_path,
         pitch,
         velocity,
-        flags_str,
         flags,
         offset,
         length_require,

@@ -64,6 +64,7 @@ pub struct PriorTriple {
     pub margin: Stat,
     pub ratio: Stat,
     /// Number of distinct voicebanks contributing to this category.
+    #[allow(dead_code)]
     pub banks: usize,
 }
 
@@ -77,6 +78,8 @@ pub struct CorpusPriors {
     pub used_banks: usize,
     pub parsed_entries: usize,
     pub classified_entries: usize,
+    /// Corpus root used for these priors, kept for diagnostics/reports.
+    #[allow(dead_code)]
     pub source: Option<PathBuf>,
 }
 

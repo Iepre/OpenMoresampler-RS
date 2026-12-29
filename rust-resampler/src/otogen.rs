@@ -282,14 +282,6 @@ pub enum EncodingMode {
 }
 
 impl EncodingMode {
-    pub fn label(self) -> &'static str {
-        match self {
-            EncodingMode::Auto => "auto",
-            EncodingMode::Utf8 => "UTF-8",
-            EncodingMode::ShiftJis => "Shift_JIS",
-        }
-    }
-
     pub fn parse(s: &str) -> Result<Self, String> {
         match s.trim().to_ascii_lowercase().as_str() {
             "auto" | "3" => Ok(EncodingMode::Auto),
@@ -536,8 +528,11 @@ pub struct Summary {
     pub quality: Option<f64>,
     /// Base pass candidate's quality cost under the same scoring (default/high).
     pub base_quality: Option<f64>,
+    #[allow(dead_code)]
     pub corpus_banks: usize,
+    #[allow(dead_code)]
     pub corpus_entries: usize,
+    #[allow(dead_code)]
     pub corpus_used: bool,
     pub learning: String,
 }
@@ -1955,7 +1950,7 @@ impl RenderParams {
 /// Build the deterministic ordered list of render passes for `effort`.
 /// Prefixes of length 1, 3 and 7 match Low, Default and High exactly, so
 /// quality cost is monotonically non-increasing as pass count increases.
-pub(crate) fn build_pass_params(
+fn build_pass_params(
     effort: Effort,
     priors: &CorpusPriors,
 ) -> Vec<(RenderParams, String)> {
@@ -4258,7 +4253,11 @@ fn generate_as(opts: &Options, kind: OtoType) -> Result<Summary, String> {
         if !needed[i] {
             continue;
         }
-        match analyze_features(&w.path, opts.effort.passes() == 1) {
+        // C+V English timing is deterministic and independent of the effort
+        // level, so it always uses the classic F0 track rather than letting
+        // `--effort` change its analysis.
+        let classic_yin = kind == OtoType::CvEnglish || opts.effort.passes() == 1;
+        match analyze_features(&w.path, classic_yin) {
             Ok(f) => features[i] = Some(f),
             Err(e) => {
                 failed[i] = true;
@@ -6816,6 +6815,109 @@ mod tests {
                 .collect();
             assert_eq!(f.len(), 5, "{}", line);
             assert!(f[3] >= 1, "preutterance > 0: {}", line);
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cv_english_is_independent_of_effort_and_corpus() {
+        let root = std::env::temp_dir().join("moresampler_rs_otogen_cven_effort_test");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let fs_rate = 44100u32;
+        let parts_tone = |parts: &[(&str, f64)]| -> Vec<f32> {
+            let mut samples = Vec::new();
+            let mut phase = 0.0f32;
+            for &(spec, amp) in parts {
+                let (dur_ms, freq) = match spec.split_once('@') {
+                    Some((d, f)) => (d.parse::<f64>().unwrap(), f.parse::<f32>().unwrap()),
+                    None => (spec.parse::<f64>().unwrap(), 220.0f32),
+                };
+                let n = (fs_rate as f64 * dur_ms / 1000.0).round() as usize;
+                for _ in 0..n {
+                    phase += 2.0 * std::f32::consts::PI * freq / fs_rate as f32;
+                    samples.push(amp as f32 * phase.sin());
+                }
+            }
+            samples
+        };
+        let take = parts_tone(&[
+            ("60@180", 0.35),
+            ("300@220", 0.8),
+            ("60@200", 0.5),
+            ("120@220", 0.0),
+        ]);
+        let mut ext = parts_tone(&[("60@180", 0.35), ("280@220", 0.8), ("60@200", 0.5)]);
+        ext.extend(parts_tone(&[("220@220", 0.0)]));
+        ext.extend(parts_tone(&[
+            ("60@180", 0.35),
+            ("280@330", 0.8),
+            ("60@300", 0.5),
+            ("120@330", 0.0),
+        ]));
+        let vowel = parts_tone(&[("80@220", 0.0), ("500@220", 0.8), ("120@220", 0.0)]);
+        let diph = parts_tone(&[
+            ("80@220", 0.0),
+            ("250@220", 0.8),
+            ("250@330", 0.6),
+            ("120@330", 0.0),
+        ]);
+        let blend_r = parts_tone(&[
+            ("80@220", 0.0),
+            ("350@220", 0.8),
+            ("280@160", 0.55),
+            ("120@160", 0.0),
+        ]);
+        let blend_n = parts_tone(&[
+            ("80@220", 0.0),
+            ("300@220", 0.8),
+            ("250@220", 0.5),
+            ("120@220", 0.0),
+        ]);
+        let breath = parts_tone(&[("80@220", 0.0), ("260@700", 0.3), ("120@700", 0.0)]);
+        for (name, samples) in [
+            ("b_ax_b.wav", &take),
+            ("b_ax_b_sil_b_iy_b.wav", &ext),
+            ("aa.wav", &vowel),
+            ("ay.wav", &diph),
+            ("aa_r.wav", &blend_r),
+            ("ae_n.wav", &blend_n),
+            ("br.wav", &breath),
+        ] {
+            crate::audio::write_wav(&root.join(name), samples, fs_rate, 16).unwrap();
+        }
+
+        // C+V English timing is deterministic: every effort level and corpus
+        // setting must produce byte-identical oto.ini (classic F0 analysis
+        // always, one pass, no corpus priors).
+        let cases = [
+            (Effort::Low, false),
+            (Effort::Default, false),
+            (Effort::Default, true),
+            (Effort::High, false),
+            (Effort::High, true),
+            (Effort::Custom(5), true),
+        ];
+        let mut baseline: Option<String> = None;
+        for (effort, use_corpus) in cases {
+            let mut o = Options::new_test(root.clone());
+            o.effort = effort;
+            o.use_corpus = use_corpus;
+            // Point the corpus at a directory that does not exist: C+V must
+            // never try to read it.
+            o.corpus_dir = Some(root.join("no-such-corpus"));
+            let s = generate_as(&o, OtoType::CvEnglish).unwrap();
+            assert_eq!(s.passes, 1);
+            assert_eq!(s.oto_type, OtoType::CvEnglish);
+            let text = fs::read_to_string(&s.oto_path).unwrap();
+            match &baseline {
+                Some(b) => assert_eq!(
+                    b, &text,
+                    "C+V English output changed for effort {:?} (use_corpus={})",
+                    effort, use_corpus
+                ),
+                None => baseline = Some(text),
+            }
         }
         let _ = fs::remove_dir_all(&root);
     }

@@ -1013,7 +1013,7 @@ mod tests {
             for ch in kata.chars() {
                 let u = ch as u32;
                 assert!(
-                    matches!(u, 0x30A1..=0x30F6 | 0x30FD..=0x30FE | 0x30F4),
+                    matches!(u, 0x30A1..=0x30F6 | 0x30FD..=0x30FE),
                     "{} -> {} produced non-katakana U+{:04X}",
                     ro,
                     kata,
