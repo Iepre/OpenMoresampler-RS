@@ -30,6 +30,7 @@ mod dsp;
 mod effects;
 mod flags;
 mod otogen;
+mod otogen_arpasing;
 mod otogen_english;
 mod otogen_learn;
 mod otogen_mora;

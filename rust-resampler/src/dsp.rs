@@ -28,7 +28,7 @@ pub struct Analysis {
 
 /// Magic header for `.rsr` analysis cache files (version 1).
 const RSR_MAGIC: &[u8; 4] = b"RSR1";
-const RSR_VERSION: u32 = 1;
+const RSR_VERSION: u32 = 2;
 
 impl Analysis {
     pub fn voiced_count(&self) -> usize {
@@ -502,14 +502,18 @@ fn analyze_impl(x: &[f32], fs: u32, fmin: f32, fmax: f32, classic: bool) -> Anal
     }
 
     // ---- Clean up the F0 track ----
-    // 1) Octave-error correction and mild median smoothing.
+    // 1) Octave-error correction and mild median smoothing. The classic path
+    //    uses a 5-frame neighbourhood; the improved synthesis path looks at
+    //    9 frames so octave jumps and vibrato are judged against a longer
+    //    stable context.
+    let oct_radius: isize = if classic { 2 } else { 4 };
     let mut f0c = f0.clone();
     for i in 0..nframes {
         if f0[i] <= 0.0 {
             continue;
         }
-        let mut vals: Vec<f32> = Vec::with_capacity(5);
-        for j in -2isize..=2 {
+        let mut vals: Vec<f32> = Vec::with_capacity((oct_radius * 2 + 1) as usize);
+        for j in -oct_radius..=oct_radius {
             let k = i as isize + j;
             if k >= 0 && (k as usize) < nframes && f0[k as usize] > 0.0 {
                 vals.push(f0[k as usize]);
@@ -550,13 +554,17 @@ fn analyze_impl(x: &[f32], fs: u32, fmin: f32, fmax: f32, classic: bool) -> Anal
         let ge = i;
         let gap = ge - gs;
         // Classic analysis only bridged 1-2 frame dropouts; the improved
-        // synthesis path also bridges 3-4 frame gaps with a tight pitch ratio.
+        // synthesis path bridges 3-4 frame gaps with a tight pitch ratio and
+        // 5-6 frame gaps (up to ~60 ms at the analysis hop) only when the
+        // pitch on both sides is nearly identical.
         let (max_gap, max_ratio) = if classic {
             (2usize, 1.6f32)
         } else if gap <= 2 {
             (2usize, 1.6f32)
-        } else {
+        } else if gap <= 4 {
             (4usize, 1.35f32)
+        } else {
+            (6usize, 1.15f32)
         };
         if gap <= max_gap && gs > 0 && ge < nframes {
             let left = f0c[gs - 1];
@@ -1469,6 +1477,49 @@ mod tests {
     }
 
     #[test]
+    fn improved_f0_bridges_longer_dropouts_than_classic() {
+        let fs = 44100;
+        let x = sine(220.0, fs, 0.8);
+        let hop = {
+            let target = fs as f32 * 0.005;
+            let mut h = 2usize;
+            while (h as f32) < target {
+                h <<= 1;
+            }
+            h
+        };
+        // Zeroed dropouts of a few frames in the middle of a sustained vowel:
+        // the classic track leaves longer gaps unvoiced, while the improved
+        // path bridges them when the pitch on both sides matches (and never
+        // drops below the classic voiced count).
+        let center = x.len() / 2;
+        let mut improved_gain = false;
+        for frames in [4usize, 6, 8, 10, 12, 16] {
+            let mut y = x.clone();
+            let gap = hop * frames;
+            for v in &mut y[center - gap / 2..center + gap / 2] {
+                *v = 0.0;
+            }
+            let a = analyze(&y, fs, 80.0, 800.0);
+            let c = analyze_classic(&y, fs, 80.0, 800.0);
+            assert!(
+                a.voiced_count() >= c.voiced_count(),
+                "gap {} frames: improved {} classic {}",
+                frames,
+                a.voiced_count(),
+                c.voiced_count()
+            );
+            if a.voiced_count() > c.voiced_count() {
+                improved_gain = true;
+                // The bridged frames keep the original pitch.
+                let mid = a.f0[a.f0.len() / 2];
+                assert!((mid - 220.0).abs() < 8.0, "bridged f0={}", mid);
+            }
+        }
+        assert!(improved_gain, "improved F0 path did not bridge any tested gap");
+    }
+
+    #[test]
     fn yin_rejects_silence() {
         let x = vec![0.0f32; 44100];
         let a = analyze(&x, 44100, 80.0, 800.0);
@@ -1517,6 +1568,13 @@ mod tests {
         assert!(Analysis::load_rsr(&path, fs, 80.0, 800.0, 12345, 1000).is_none());
         assert!(Analysis::load_rsr(&path, fs, 70.0, 800.0, 12345, 999).is_none());
         assert!(Analysis::load_rsr(&path, 48000, 80.0, 800.0, 12345, 999).is_none());
+        // A cache written by an older RSR_VERSION is a cache miss, never
+        // silently reused after the F0 cleanup rules change.
+        let mut old_ver = std::fs::read(&path).unwrap();
+        old_ver[4..8].copy_from_slice(&(RSR_VERSION - 1).to_le_bytes());
+        std::fs::write(&path, &old_ver).unwrap();
+        assert!(Analysis::load_rsr(&path, fs, 80.0, 800.0, 12345, 999).is_none());
+        a.save_rsr(&path, 80.0, 800.0, 12345, 999).unwrap();
         // A stored NaN is rejected rather than propagated into synthesis.
         let mut nan_bytes = std::fs::read(&path).unwrap();
         nan_bytes[52..56].copy_from_slice(&f32::NAN.to_le_bytes());

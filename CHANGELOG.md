@@ -1,5 +1,83 @@
 # Changelog
 
+## v1.6.0 - December 2026 (Arpasing English, MIT license, spectral-flux timing, better F0)
+
+### New features
+
+- **Arpasing (word-based ARPAbet English) otogen** - auto-detected and
+  selectable as prompt choice `5` or `--type arpasing` (aliases `arpabet`,
+  `arp`, `en-arpasing`, `en-arpabet`, `arpabet-sing`, `arpasing-english`,
+  `english-arpasing`, `5`). Continuous `_`-joined ARPAbet streams from the
+  Cadlaxa / Kanru Hua word-based reclists (`aa_aa_iy_aa_er_aa`,
+  `p_aa_r_k_d_aa_r_y_aa_l_k_aa_r_v_w_aa_ch_l_aa_r_jh`, cluster folder
+  `dr_..._dh`, vocal-fry pairs `aa_aa`) render the OpenUtau `EN Arpasing`
+  aliases `- p1`, `p1 p2`, ..., `pN -`. Repeated alias names are numbered
+  like the OREMO `base_oto.ini` (`- aa`, `- aa1`, `aa -`, `aa -1`,
+  `aa r`, `aa r1`, `aa r2`, ...). Timings are measured from the audio: each
+  recording is segmented into `N` units on energy dips around the reclist
+  grid, refined passes (from pass 6) use dynamic-programming boundary
+  placement, and `- p1` / pairs / `pN -` anchor on the measured unit
+  boundaries and voiced or spectral-flux onsets. Corpus learning stays off;
+  the effort level selects the number of refinement passes. `-` in a stem
+  and two-token vowel+consonant stems are rejected, so C+V English blends
+  (`ae_ng`, `aa_r`) and Japanese `_`-separated VCV names (`a_ka`) never
+  collide with Arpasing; `--yes` keeps an auto-detected Arpasing bank
+  instead of forcing Japanese CV.
+- **MIT license** - the project is now released under the MIT License
+  (`LICENSE`, `license = "MIT"` in `Cargo.toml`), replacing GPL-3.0-only.
+  The crate still has zero dependencies; any future third-party crate must
+  be MIT-compatible and attributed so the project can remain MIT-licensed.
+
+### Accuracy
+
+- **Spectral-flux onset curve for every bank type** - each WAV analysis now
+  computes a 5 ms positive spectral-flux curve (512-point radix-2 FFT, 32
+  log-spaced bands 60 Hz-8 kHz), normalized to `[0, 1]`, alongside the RMS
+  envelope and YIN track. Multi-pass efforts (all CV / VCV / CVVC / C+V /
+  Arpasing refined passes) anchor the vowel onset on the strongest flux peak
+  near the YIN/energy onset, falling back to the YIN onset, the energy onset
+  and the first clear flux rise (whisper/fricative takes). The curve is
+  computed identically for classic and improved YIN, so C+V English output
+  stays byte-identical across effort levels and the classic low-effort
+  output is untouched.
+- **C+V English timing** - take vowel onsets snap to the nearby spectral-flux
+  peak, and the final-consonant position of `C-V-C` takes now follows the
+  release burst's flux peak after the closure instead of only the closure
+  edge. Timing remains deterministic single-pass and effort-independent.
+- **Arpasing measured timing** - `- p1` and `pN -` use YIN voiced onsets
+  with a spectral-flux fallback for unvoiced consonants; pair aliases anchor
+  on the measured unit boundary rather than the fixed 300 ms OREMO grid.
+
+### Resampler
+
+- **Improved F0 cleanup (synthesis and multi-pass otogen)** - the non-classic
+  YIN post-processing now uses a 9-frame median window for octave-error
+  correction (classic stays at 5 frames) and bridges 5-6 frame unvoiced
+  dropouts when the pitch ratio across the gap is below 1.15 (in addition to
+  the existing 3-4 frame bridge at ratio < 1.35). Classic analysis is
+  unchanged.
+- **`.rsr` cache format version 2** - the analysis cache version is bumped
+  so caches written before the improved F0 cleanup are treated as misses and
+  rebuilt on the next normal render; the file magic remains `RSR1`.
+
+### Tests & compatibility
+
+- **86 unit tests** (up from 80): Arpasing stream parsing, scoring and
+  detection, `_`/`-` and two-token disambiguation, full render + OREMO-style
+  duplicate numbering, spectral-flux onset location and classic/improved
+  independence, F0 gap bridging (improved bridges more than classic), and
+  stale-version `.rsr` cache rejection.
+- **New probe `arpasing_e2e.py`**: builds a synthetic Cadlaxa-named bank,
+  checks the alias multiset (`sum(N+1)` entries, numbered duplicates, no
+  duplicate names), timing validity, auto-detection and `--yes`, interactive
+  prompt `5` and Enter accepting the detected type, skipped naming prompt,
+  effort prompt, `low == custom=1`, high-effort determinism, identical alias
+  plan across effort levels, C+V English and Japanese banks not detected as
+  Arpasing, and cancel/EOF safety.
+- **Compatibility**: classic otogen identity is unchanged (`--effort low`,
+  `--custom=1`, `--passes 1` still hash to `373ed44d738de340`), C+V English
+  output is still byte-identical across effort/corpus settings, and the
+  resampler output stays bit-identical across thread counts.
 ## v1.5.0 — December 2026 (Parallel DSP, safer wavtool, otogen preview)
 
 ### New features

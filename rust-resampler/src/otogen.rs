@@ -35,8 +35,9 @@ Usage:
 
 Drag-and-drop:
   Drop a folder containing .wav files (and optionally index.csv) onto
-  moresampler-rs.exe. When asked, choose CV, VCV, CVVC or C+V English and
-  otogen renders the oto.ini for that voicebank type. The folder is scanned
+  moresampler-rs.exe. When asked, choose CV, VCV, CVVC, C+V English or
+  Arpasing and otogen renders the oto.ini for that voicebank type. The
+  folder is scanned
   recursively, unrelated files are ignored, and an existing oto.ini is
   backed up to oto.ini.bak first.
 
@@ -60,6 +61,17 @@ Oto types:
         Timing is deterministic (single pass, no corpus learning), so
         the naming and effort questions are skipped; only the encoding is
         asked. Duplicate aliases are dropped, never renamed.
+  ARPASING  word-based ARPAbet English (Arpasing) banks used by the
+        OpenUtau \"EN Arpasing\" phonemizer: continuous phoneme streams
+        joined by \"_\" (aa_aa_iy_aa_er_aa, p_aa_r_k_d_aa_r_y_aa_..., the
+        Cadlaxa / Kanru Hua word-based reclists). Each recording p1..pN
+        contributes \"- p1\", \"p1 p2\", \"p2 p3\", ..., \"pN -\"; repeated
+        alias names are numbered like the OREMO base oto (aa r, aa r1,
+        aa r2, ...). The recording is segmented by measured energy dips
+        (dynamic-programming boundary placement on the refined passes),
+        so the timings adapt to the actual audio instead of the fixed
+        recording grid. Corpus learning stays off; the effort level
+        selects the number of refinement passes.
   Multi-mora recordings separated by \"-\", \"_\" or \"/\" (for example
   ka-ki-ku-ke-ko-ka-N-ka.wav, a_a_i_a_u.wav, ka/ki/ku.wav) are split into
   moras and segmented across the audio. Pure kana names are also split
@@ -68,22 +80,24 @@ Oto types:
   Leading separators before a single mora (_ka, -ka, _か) are treated as
   dedicated VCV entries.
   Interactive mode always shows the auto-detected bank type and script
-  suggestion, then asks CV / VCV / CVVC / C+V English, how aliases should be
-  named (Japanese banks), the output encoding (UTF-8 / Shift_JIS / Auto) and
-  the effort level (Low / Default / High / Custom, with 1-64 render passes
-  for Custom; Japanese banks) before rendering. Use --type (or the compatible
-  --vcv / --cvvc flags), --format / --naming, --encoding and --effort /
-  --passes to skip the questions; --yes uses CV, auto encoding and Default
-  effort, except that an auto-detected C+V English bank keeps C+V English.
+  suggestion, then asks CV / VCV / CVVC / C+V English / Arpasing, how aliases
+  should be named (Japanese banks), the output encoding (UTF-8 / Shift_JIS /
+  Auto) and the effort level (Low / Default / High / Custom, with 1-64 render
+  passes for Custom; Japanese and Arpasing banks) before rendering. Use
+  --type (or the compatible --vcv / --cvvc flags), --format / --naming,
+  --encoding and --effort / --passes to skip the questions; --yes uses CV,
+  auto encoding and Default effort, except that an auto-detected English
+  ARPAbet bank keeps its own type.
   Enter accepts the suggestion; q cancels (exit code 0) and closing stdin
   (EOF) cancels with an error (exit code 1) in both cases without changing
   oto.ini.
 
 Options:
-  --type cv|vcv|cvvc|c+v|auto
-                            render CV, VCV, CVVC or C+V English oto.ini
-                            without asking; c+v is also accepted as cpv,
-                            cv+, cveng, cven, english-cv or 4; auto detects
+  --type cv|vcv|cvvc|c+v|arpasing|auto
+                            render CV, VCV, CVVC, C+V English or Arpasing
+                            oto.ini without asking; c+v is also accepted as
+                            cpv, cv+, cveng, cven, english-cv or 4, arpasing
+                            as arpabet, arp, en-arpasing or 5; auto detects
                             the bank type and still asks
   --format auto|romaji|hiragana|katakana|kunrei|english|1|2|3|
            romaji_hiragana|romaji_hiragana_katakana|all
@@ -314,6 +328,10 @@ pub enum OtoType {
     /// C+V English (ARPAbet) bank: one alias per phoneme with
     /// `- C` / `C` / `C -` and `- V` / `V` / `V -` shapes.
     CvEnglish,
+    /// Word-based Arpasing (ARPAbet English) bank: continuous phoneme
+    /// streams joined by `_` (`aa_aa_iy_aa_er_aa`, `p_aa_r_k_d_aa_...`)
+    /// with `- p1`, `p1 p2`, ..., `pN -` aliases.
+    Arpasing,
 }
 
 impl OtoType {
@@ -324,7 +342,14 @@ impl OtoType {
             OtoType::Cvvc => "CVVC",
             OtoType::VcvCvvc => "VCV+CVVC",
             OtoType::CvEnglish => "C+V English",
+            OtoType::Arpasing => "ARPAbet English (Arpasing)",
         }
+    }
+
+    /// Both English ARPAbet recording styles: deterministic single-pass
+    /// timing, ARPAbet aliases, no corpus learning, no Japanese naming.
+    pub fn is_arpabet(self) -> bool {
+        matches!(self, OtoType::CvEnglish | OtoType::Arpasing)
     }
 }
 
@@ -556,6 +581,7 @@ pub struct Summary {
     pub dry_run: bool,
     /// Generated entries (alias, file, timing) for `--report`.
     pub entry_rows: Vec<(String, String, Timing)>,
+
 }
 
 #[derive(Clone, Debug)]
@@ -718,8 +744,10 @@ fn parse_type_choice(a: &str) -> Result<OtoType, String> {
         "cvvc" | "3" => Ok(OtoType::Cvvc),
         "c+v" | "cpv" | "cv+" | "cveng" | "cven" | "cv-english" | "c+v-english" | "english-cv"
         | "4" => Ok(OtoType::CvEnglish),
+        "arpasing" | "arpabet" | "arpabet-sing" | "en-arpasing" | "en-arpabet" | "arp"
+        | "arpasing-english" | "english-arpasing" | "5" => Ok(OtoType::Arpasing),
         _ => Err(format!(
-            "invalid oto type '{}' (expected cv, vcv, cvvc, c+v or auto)",
+            "invalid oto type '{}' (expected cv, vcv, cvvc, c+v, arpasing or auto)",
             a
         )),
     }
@@ -1434,12 +1462,201 @@ struct AudioFeatures {
     vowel_start_ms: Option<f64>,
     /// Energy-based onset fallback for unvoiced / whisper recordings.
     energy_onset_ms: Option<f64>,
+    /// Positive spectral flux per `flux_hop_ms` frame, normalized to [0, 1]
+    /// (frame `i` is centered on `i * flux_hop_ms`).
+    flux: Vec<f32>,
+    flux_hop_ms: f64,
+    /// Strongest spectral-flux peak near the vowel/energy onset (refined
+    /// onset anchor for multi-pass efforts and C+V English).
+    flux_vowel_ms: Option<f64>,
+    /// First clear spectral-flux rise in the active region (unvoiced onset
+    /// fallback that works for fricatives and whisper banks).
+    flux_onset_ms: Option<f64>,
     silent: bool,
     frame_ms: f64,
     peak_rms: f64,
     rms: Vec<f64>,
     f0_hop_ms: f64,
     f0: Vec<f32>,
+}
+
+/// In-place iterative radix-2 FFT. `re` and `im` must have the same power-of-two
+/// length. Used only for the spectral-flux onset curve (no extra crates).
+fn fft_radix2(re: &mut [f32], im: &mut [f32]) {
+    let n = re.len();
+    if n < 2 || n != im.len() || !n.is_power_of_two() {
+        return;
+    }
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+    let mut len = 2usize;
+    while len <= n {
+        let ang = -2.0 * std::f32::consts::PI / len as f32;
+        let (w_re, w_im) = (ang.cos(), ang.sin());
+        let half = len / 2;
+        let mut i = 0usize;
+        while i < n {
+            let (mut cur_re, mut cur_im) = (1.0f32, 0.0f32);
+            for k in 0..half {
+                let a = i + k;
+                let b = a + half;
+                let tr = re[b] * cur_re - im[b] * cur_im;
+                let ti = re[b] * cur_im + im[b] * cur_re;
+                re[b] = re[a] - tr;
+                im[b] = im[a] - ti;
+                re[a] += tr;
+                im[a] += ti;
+                let next_re = cur_re * w_re - cur_im * w_im;
+                cur_im = cur_re * w_im + cur_im * w_re;
+                cur_re = next_re;
+            }
+            i += len;
+        }
+        len <<= 1;
+    }
+}
+
+/// Positive spectral flux per 5 ms frame: log band-energy rises summed over
+/// log-spaced bands (60 Hz - 8 kHz), normalized to [0, 1].
+fn spectral_flux(samples: &[f32], fs: u32) -> (Vec<f32>, f64) {
+    const N: usize = 512;
+    const BANDS: usize = 32;
+    let hop = ((fs as usize) / 200).max(1);
+    let hop_ms = hop as f64 / fs as f64 * 1000.0;
+    if samples.is_empty() || fs == 0 {
+        return (Vec::new(), hop_ms);
+    }
+    let fs_f = fs as f64;
+    let f_lo = 60.0f64;
+    let f_hi = (fs_f * 0.5).min(8000.0).max(f_lo * 2.0);
+    let log_span = (f_hi / f_lo).ln();
+    // bin -> band index (0 = ignored), computed once.
+    let mut band_of = vec![0usize; N / 2 + 1];
+    for (b, slot) in band_of.iter_mut().enumerate() {
+        let freq = b as f64 * fs_f / N as f64;
+        if freq >= f_lo && freq <= f_hi {
+            let u = ((freq / f_lo).ln() / log_span).clamp(0.0, 0.999_999);
+            *slot = (u * BANDS as f64).floor() as usize + 1;
+        }
+    }
+    let window: Vec<f32> = (0..N)
+        .map(|i| {
+            let x = 2.0 * std::f32::consts::PI * i as f32 / (N - 1) as f32;
+            0.5 - 0.5 * x.cos()
+        })
+        .collect();
+    let nflux = samples.len() / hop + 1;
+    let half = (N / 2) as isize;
+    let mut flux = vec![0.0f32; nflux];
+    let mut prev = vec![0.0f32; BANDS + 1];
+    let mut cur = vec![0.0f32; BANDS + 1];
+    let mut re = vec![0.0f32; N];
+    let mut im = vec![0.0f32; N];
+    for (fi, out) in flux.iter_mut().enumerate() {
+        let center = (fi * hop) as isize;
+        let start = center - half;
+        for i in 0..N {
+            let idx = start + i as isize;
+            re[i] = if idx >= 0 && (idx as usize) < samples.len() {
+                samples[idx as usize] * window[i]
+            } else {
+                0.0
+            };
+            im[i] = 0.0;
+        }
+        fft_radix2(&mut re, &mut im);
+        cur.fill(0.0);
+        for b in 0..=N / 2 {
+            let band = band_of[b];
+            if band == 0 {
+                continue;
+            }
+            let mag = (re[b] * re[b] + im[b] * im[b]).sqrt();
+            cur[band] += mag;
+        }
+        let mut sum = 0.0f32;
+        for b in 1..=BANDS {
+            let c = (1.0 + cur[b]).ln();
+            let d = c - prev[b];
+            if d > 0.0 {
+                sum += d;
+            }
+            prev[b] = c;
+        }
+        *out = sum.max(0.0);
+    }
+    let max = flux.iter().cloned().fold(0.0f32, f32::max);
+    if max > 1.0e-9 {
+        for v in &mut flux {
+            *v /= max;
+        }
+    } else {
+        flux.fill(0.0);
+    }
+    (flux, hop_ms)
+}
+
+/// Strongest spectral-flux peak within `radius_ms` of `t` (frame time is the
+/// flux index times `flux_hop_ms`). Returns None when the flux curve is empty
+/// or the peak is below `min_peak` of the global maximum.
+fn flux_peak_slice(flux: &[f32], hop_ms: f64, t: f64, radius_ms: f64, min_peak: f32) -> Option<f64> {
+    if flux.is_empty() || hop_ms <= 0.0 {
+        return None;
+    }
+    let lo = (((t - radius_ms).max(0.0)) / hop_ms).floor() as usize;
+    let hi = (((t + radius_ms).max(0.0)) / hop_ms).ceil() as usize;
+    let hi = hi.min(flux.len().saturating_sub(1));
+    if lo > hi {
+        return None;
+    }
+    let mut best_i = None;
+    let mut best = min_peak;
+    for i in lo..=hi {
+        if flux[i] > best {
+            best = flux[i];
+            best_i = Some(i);
+        }
+    }
+    best_i.map(|i| i as f64 * hop_ms)
+}
+
+fn flux_peak_near(f: &AudioFeatures, t: f64, radius_ms: f64, min_peak: f32) -> Option<f64> {
+    flux_peak_slice(&f.flux, f.flux_hop_ms, t, radius_ms, min_peak)
+}
+
+/// First clear spectral-flux rise inside `[start, end]`; used as an onset
+/// fallback for unvoiced segments and whisper recordings.
+fn local_flux_onset_ms(f: &AudioFeatures, start: f64, end: f64) -> Option<f64> {
+    if f.flux.is_empty() || f.flux_hop_ms <= 0.0 || end <= start {
+        return None;
+    }
+    let search_end = (start + (end - start) * 0.6).min(end);
+    let lo = ((start.max(0.0)) / f.flux_hop_ms).floor() as usize;
+    let hi = (((search_end.max(0.0)) / f.flux_hop_ms).ceil() as usize)
+        .min(f.flux.len().saturating_sub(1));
+    if lo > hi {
+        return None;
+    }
+    let mut best_i = None;
+    let mut best = 0.20f32;
+    for i in lo..=hi {
+        if f.flux[i] > best {
+            best = f.flux[i];
+            best_i = Some(i);
+        }
+    }
+    best_i.map(|i| (i as f64 * f.flux_hop_ms).clamp(start, end))
 }
 
 fn analyze_features(path: &Path, classic_yin: bool) -> Result<AudioFeatures, String> {
@@ -1480,6 +1697,10 @@ fn analyze_features(path: &Path, classic_yin: bool) -> Result<AudioFeatures, Str
             voiced_start_ms: None,
             vowel_start_ms: None,
             energy_onset_ms: None,
+            flux: Vec::new(),
+            flux_hop_ms: 0.0,
+            flux_vowel_ms: None,
+            flux_onset_ms: None,
             silent: true,
             frame_ms: frame as f64 / fs * 1000.0,
             peak_rms: 0.0,
@@ -1583,6 +1804,27 @@ fn analyze_features(path: &Path, classic_yin: bool) -> Result<AudioFeatures, Str
         }
     }
 
+    // Spectral-flux onset curve (computed identically for classic and
+    // improved YIN, so C+V English stays deterministic across effort levels).
+    let (flux, flux_hop_ms) = spectral_flux(&audio.samples, audio.sample_rate);
+    let mut flux_onset_ms = None;
+    for (i, &v) in flux.iter().enumerate() {
+        let t = i as f64 * flux_hop_ms;
+        if t + 1.0 < active_start_ms {
+            continue;
+        }
+        if v >= 0.30 {
+            flux_onset_ms = Some(t.clamp(active_start_ms, active_end_ms));
+            break;
+        }
+    }
+    let mut flux_vowel_ms = None;
+    if let Some(cand) = vowel_start_ms.or(energy_onset_ms) {
+        if let Some(p) = flux_peak_slice(&flux, flux_hop_ms, cand, 35.0, 0.25) {
+            flux_vowel_ms = Some(p.clamp(active_start_ms, active_end_ms));
+        }
+    }
+
     Ok(AudioFeatures {
         duration_ms,
         active_start_ms,
@@ -1590,6 +1832,10 @@ fn analyze_features(path: &Path, classic_yin: bool) -> Result<AudioFeatures, Str
         voiced_start_ms,
         vowel_start_ms,
         energy_onset_ms,
+        flux,
+        flux_hop_ms,
+        flux_vowel_ms,
+        flux_onset_ms,
         silent: false,
         frame_ms,
         peak_rms,
@@ -1598,6 +1844,7 @@ fn analyze_features(path: &Path, classic_yin: bool) -> Result<AudioFeatures, Str
         f0: analysis.f0,
     })
 }
+
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OnsetSource {
@@ -1679,6 +1926,11 @@ struct RenderParams {
     seg_min_seg_frac: f64,
     seg_min_seg_ms: f64,
     seg_dist_weight: f64,
+    /// Use global dynamic-programming boundary placement for multi-token
+    /// recordings instead of the greedy per-boundary search. Improved passes
+    /// only: the base pass keeps the greedy search so low effort stays
+    /// byte-identical to earlier releases.
+    seg_dp: bool,
 
     seq_first_lead_ms: f64,
     seq_cv_trust_lead_ms: f64,
@@ -1768,6 +2020,7 @@ impl RenderParams {
             seg_min_seg_frac: 0.45,
             seg_min_seg_ms: 50.0,
             seg_dist_weight: 0.15,
+            seg_dp: false,
 
             seq_first_lead_ms: 8.0,
             seq_cv_trust_lead_ms: 20.0,
@@ -1964,13 +2217,15 @@ impl RenderParams {
         p
     }
 
-    /// High-effort sequence segmentation: wider boundary search window and a
-    /// stronger preference for real RMS dips around the uniform beat grid.
+    /// High-effort sequence segmentation: wider boundary search window, a
+    /// stronger preference for real RMS dips around the uniform beat grid,
+    /// and globally optimal (dynamic-programming) boundary placement.
     fn with_alt_segmentation(mut self) -> Self {
         self.seg_smooth_radius = 2;
         self.seg_half_win_frac = 0.32;
         self.seg_half_win_cap_ms = 320.0;
         self.seg_dist_weight = 0.30;
+        self.seg_dp = true;
         self
     }
 }
@@ -2080,19 +2335,28 @@ fn build_pass_params(
 fn onset_anchor(f: &AudioFeatures, p: &RenderParams) -> Option<f64> {
     match p.onset_source {
         OnsetSource::Base => f.voiced_start_ms,
+        // Refined passes prefer the spectral-flux onset peak near the
+        // vowel/energy onset: it snapshots the actual transient instead of
+        // the coarse YIN hop or RMS threshold, and still has the old anchors
+        // as fallbacks for very quiet or noisy takes.
         OnsetSource::Vowel => f
-            .vowel_start_ms
+            .flux_vowel_ms
+            .or(f.vowel_start_ms)
             .or(f.voiced_start_ms)
-            .or(f.energy_onset_ms),
+            .or(f.energy_onset_ms)
+            .or(f.flux_onset_ms),
     }
 }
 
 /// The scoring anchor is the most reliable vowel onset available:
-/// vowel-body onset, then raw YIN onset, then energy onset (whisper banks).
+/// spectral-flux refined onset, vowel-body onset, raw YIN onset, energy
+/// onset, then the first clear spectral rise (whisper/fricative banks).
 fn scoring_anchor(f: &AudioFeatures) -> Option<f64> {
-    f.vowel_start_ms
+    f.flux_vowel_ms
+        .or(f.vowel_start_ms)
         .or(f.voiced_start_ms)
         .or(f.energy_onset_ms)
+        .or(f.flux_onset_ms)
 }
 
 fn trailing_cut(f: &AudioFeatures, p: &RenderParams) -> f64 {
@@ -2509,6 +2773,24 @@ fn detect_bank_type(opts: &Options) -> (OtoType, String) {
         }
     }
 
+    // Arpasing (word-based ARPAbet English): continuous phoneme streams
+    // joined by `_`. Detection needs unambiguous streams (>= 4 tokens) so
+    // C+V English blends (`aa_r`) and Japanese `_`-separated VCV names
+    // (`a_ka`) never trigger it; those stems do not parse at all.
+    {
+        let stems: Vec<&str> = candidates.iter().map(|c| c.alias_raw.trim()).collect();
+        let score = crate::otogen_arpasing::arpasing_bank_score(&stems);
+        if score.strong >= 2 && score.strong * 2 >= score.matched {
+            return (
+                OtoType::Arpasing,
+                format!(
+                    "word-based Arpasing recordings detected: {} of {} stems parse as ARPAbet streams, {} long streams",
+                    score.matched, score.total, score.strong
+                ),
+            );
+        }
+    }
+
     if oto_cvvc > 0 && oto_cvvc >= oto_vcv / 2 {
         return (
             OtoType::Cvvc,
@@ -2575,9 +2857,9 @@ fn kind_flags(kind: OtoType) -> (bool, bool) {
         OtoType::Vcv => (true, false),
         OtoType::Cvvc => (false, true),
         OtoType::VcvCvvc => (true, true),
-        // C+V English banks use their own ARPAbet alias plan, never the
+        // Both English ARPAbet styles use their own alias plans, never the
         // Japanese VCV/CVVC expansion.
-        OtoType::CvEnglish => (false, false),
+        OtoType::CvEnglish | OtoType::Arpasing => (false, false),
     }
 }
 
@@ -3015,10 +3297,39 @@ fn segment_mora_audio(f: &AudioFeatures, count: usize, p: &RenderParams) -> Vec<
             .collect();
     }
 
-    // Lightly smooth RMS (~10 ms window) so single-sample transients don't skew
-    // boundary snapping.
+    let half_win = (step * p.seg_half_win_frac).min(p.seg_half_win_cap_ms);
+    let min_seg = (step * p.seg_min_seg_frac).max(p.seg_min_seg_ms);
+    if p.seg_dp {
+        if let Some(bounds) = segment_units_dp(f, count, start, end, half_win, min_seg, p.seg_dist_weight, p.seg_smooth_radius) {
+            return (0..count).map(|i| (bounds[i], bounds[i + 1])).collect();
+        }
+    }
+    segment_units_greedy(f, count, start, end, half_win, min_seg, p.seg_dist_weight, p.seg_smooth_radius)
+        .map(|b| (0..count).map(|i| (b[i], b[i + 1])).collect())
+        .unwrap_or_else(|| {
+            (0..count)
+                .map(|i| (start + i as f64 * step, start + (i + 1) as f64 * step))
+                .collect()
+        })
+}
+
+/// Greedy per-boundary dip search (the original segmentation): each boundary
+/// is placed at the quietest frame near the uniform grid position, left to
+/// right. Kept verbatim as the base-pass path so low-effort output stays
+/// byte-identical to earlier releases.
+#[allow(clippy::too_many_arguments)]
+fn segment_units_greedy(
+    f: &AudioFeatures,
+    count: usize,
+    start: f64,
+    end: f64,
+    half_win: f64,
+    min_seg: f64,
+    dist_weight: f64,
+    smooth_radius: usize,
+) -> Option<Vec<f64>> {
     let n = f.rms.len();
-    let rad = p.seg_smooth_radius.max(1);
+    let rad = smooth_radius.max(1);
     let mut smooth = vec![0.0f64; n];
     for i in 0..n {
         let a = i.saturating_sub(rad);
@@ -3027,10 +3338,9 @@ fn segment_mora_audio(f: &AudioFeatures, count: usize, p: &RenderParams) -> Vec<
         smooth[i] = sum / (b - a) as f64;
     }
 
+    let step = (end - start).max(1.0) / count as f64;
     let mut bounds = Vec::with_capacity(count + 1);
     bounds.push(start);
-    let half_win = (step * p.seg_half_win_frac).min(p.seg_half_win_cap_ms);
-    let min_seg = (step * p.seg_min_seg_frac).max(p.seg_min_seg_ms);
     for i in 1..count {
         let center = start + i as f64 * step;
         let prev = *bounds.last().unwrap_or(&start);
@@ -3047,7 +3357,7 @@ fn segment_mora_audio(f: &AudioFeatures, count: usize, p: &RenderParams) -> Vec<
                 let t = (fi as f64 + 0.5) * f.frame_ms;
                 let norm_e = smooth[fi] / f.peak_rms;
                 let dist = (t - center) / half_win.max(1.0);
-                let score = norm_e + p.seg_dist_weight * dist * dist;
+                let score = norm_e + dist_weight * dist * dist;
                 if score < best_score {
                     best_score = score;
                     best_t = t;
@@ -3058,8 +3368,152 @@ fn segment_mora_audio(f: &AudioFeatures, count: usize, p: &RenderParams) -> Vec<
         bounds.push(best);
     }
     bounds.push(end);
+    Some(bounds)
+}
 
-    (0..count).map(|i| (bounds[i], bounds[i + 1])).collect()
+/// Globally optimal (Viterbi) boundary placement for multi-token
+/// recordings: choose the `count - 1` internal boundaries that jointly
+/// minimize dip energy plus grid deviation plus step irregularity, with
+/// monotonic boundaries and a minimum unit length. Fixes the greedy search
+/// when two boundaries compete for the same dip, or one noisy frame deflects
+/// a boundary. `O(count * K^2)` in the number of candidate frames `K`.
+#[allow(clippy::too_many_arguments)]
+fn segment_units_dp(
+    f: &AudioFeatures,
+    count: usize,
+    start: f64,
+    end: f64,
+    half_win: f64,
+    min_seg: f64,
+    dist_weight: f64,
+    smooth_radius: usize,
+) -> Option<Vec<f64>> {
+    if count < 2 || f.frame_ms <= 0.0 || f.rms.is_empty() || f.peak_rms <= 0.0 {
+        return None;
+    }
+    let n = f.rms.len();
+    let rad = smooth_radius.max(1);
+    let mut smooth = vec![0.0f64; n];
+    for i in 0..n {
+        let a = i.saturating_sub(rad);
+        let b = (i + rad + 1).min(n);
+        let sum: f64 = f.rms[a..b].iter().sum();
+        smooth[i] = sum / (b - a) as f64;
+    }
+
+    let span = (end - start).max(1.0);
+    let step = span / count as f64;
+    let half_win = half_win.max(f.frame_ms);
+    let min_seg = min_seg.max(f.frame_ms);
+
+    // Candidate frames per boundary, clipped to the recording and to the
+    // global monotonicity envelope.
+    let nb = count - 1;
+    let mut cands: Vec<Vec<usize>> = Vec::with_capacity(nb);
+    for i in 1..=nb {
+        let center = start + i as f64 * step;
+        let lo = (center - half_win).max(start + min_seg).max(0.0);
+        let hi = (center + half_win)
+            .min(end - min_seg * (count - i) as f64)
+            .min(f.duration_ms);
+        if hi <= lo {
+            return None;
+        }
+        let fi_lo = ((lo / f.frame_ms).floor() as usize).min(n.saturating_sub(1));
+        let fi_hi = ((hi / f.frame_ms).ceil() as usize).min(n.saturating_sub(1));
+        if fi_hi < fi_lo {
+            return None;
+        }
+        cands.push((fi_lo..=fi_hi).collect());
+    }
+    if cands.iter().any(|c| c.is_empty()) {
+        return None;
+    }
+
+    // Node cost: dip energy + deviation from the uniform grid position.
+    let node_cost = |bi: usize, fi: usize| -> f64 {
+        let t = (fi as f64 + 0.5) * f.frame_ms;
+        let center = start + (bi + 1) as f64 * step;
+        let norm_e = smooth[fi] / f.peak_rms;
+        let dist = (t - center) / half_win;
+        norm_e + dist_weight * dist * dist
+    };
+    // Transition cost: keep the inter-boundary step near the grid step so
+    // the boundary sequence stays rhythmically plausible.
+    let min_seg_f = (min_seg / f.frame_ms).ceil().max(1.0);
+    let trans_cost = |fa: usize, fb: usize| -> f64 {
+        let delta = fb as f64 - fa as f64;
+        if delta < min_seg_f {
+            return f64::INFINITY;
+        }
+        let expected = step / f.frame_ms;
+        0.2 * dist_weight * ((delta - expected) / expected.max(1.0)).powi(2)
+    };
+
+    // Viterbi over boundaries.
+    let mut dp: Vec<Vec<f64>> = vec![vec![f64::INFINITY; cands[0].len()]; nb];
+    let mut back: Vec<Vec<usize>> = vec![vec![0; cands[0].len()]; nb];
+    for (k, &fi) in cands[0].iter().enumerate() {
+        dp[0][k] = node_cost(0, fi);
+    }
+    for bi in 1..nb {
+        for (k, &fi) in cands[bi].iter().enumerate() {
+            let nc = node_cost(bi, fi);
+            let mut best = f64::INFINITY;
+            let mut best_j = 0usize;
+            for (j, &fj) in cands[bi - 1].iter().enumerate() {
+                if dp[bi - 1][j].is_infinite() {
+                    continue;
+                }
+                let c = dp[bi - 1][j] + trans_cost(fj, fi);
+                if c < best {
+                    best = c;
+                    best_j = j;
+                }
+            }
+            dp[bi][k] = if best.is_infinite() { f64::INFINITY } else { best + nc };
+            back[bi][k] = best_j;
+        }
+    }
+    // Termination: last boundary must leave room for the final unit.
+    let mut best_k = 0usize;
+    let mut best_cost = f64::INFINITY;
+    for (k, &fi) in cands[nb - 1].iter().enumerate() {
+        let last_frame = ((end / f.frame_ms).floor() as usize).min(n.saturating_sub(1));
+        let c = dp[nb - 1][k]
+            + if ((last_frame - fi) as f64) < min_seg_f * 0.5 {
+                f64::INFINITY
+            } else {
+                0.0
+            };
+        if c < best_cost {
+            best_cost = c;
+            best_k = k;
+        }
+    }
+    if best_cost.is_infinite() {
+        return None;
+    }
+
+    let mut frames = vec![0usize; nb];
+    let mut k = best_k;
+    for bi in (0..nb).rev() {
+        frames[bi] = cands[bi][k];
+        k = back[bi][k];
+    }
+    for w in frames.windows(2) {
+        if w[1] <= w[0] {
+            return None; // non-monotonic; caller falls back to greedy
+        }
+    }
+
+    let mut bounds = Vec::with_capacity(count + 1);
+    bounds.push(start);
+    for &fi in &frames {
+        bounds.push((fi as f64 + 0.5) * f.frame_ms);
+    }
+    bounds.push(end);
+    Some(bounds)
 }
 
 fn local_voiced_onset_ms(f: &AudioFeatures, seg_start: f64, seg_end: f64) -> Option<f64> {
@@ -3566,7 +4020,17 @@ fn cv_final_consonant_pos(f: &AudioFeatures, region: (f64, f64)) -> f64 {
         }
     }
     match best {
-        Some(i) => (i as f64 * f.frame_ms).max(s),
+        Some(i) => {
+            let closure = (i as f64 * f.frame_ms).max(s);
+            // The consonant release burst is the spectral-flux peak right
+            // after the closure; fall back to the closure itself when the
+            // take is too quiet to show a clear flux peak.
+            if let Some(p) = flux_peak_near(f, (closure + 50.0).min(e), 45.0, 0.25) {
+                p.clamp(s, e)
+            } else {
+                closure
+            }
+        }
         None => (e - 130.0).max(s),
     }
 }
@@ -3585,9 +4049,14 @@ struct CvTake {
 }
 
 fn cv_take(f: &AudioFeatures, (s, e): (f64, f64)) -> CvTake {
-    let vonset = local_voiced_onset_ms(f, s, e)
+    let mut vonset = local_voiced_onset_ms(f, s, e)
         .map(|v| v.clamp(s, e))
         .unwrap_or((s + 30.0).min(e));
+    // Snap the vowel onset to the nearby spectral-flux peak: quiet/breathy
+    // takes and slow onsets keep the voiced estimate only as a fallback.
+    if let Some(p) = flux_peak_near(f, vonset, 35.0, 0.25) {
+        vonset = p.clamp(s, e);
+    }
     CvTake {
         start: s,
         end: e,
@@ -3788,9 +4257,160 @@ fn render_cv_english_specs(rc: &RenderCtx, p: &RenderParams) -> Vec<EntrySpec> {
     specs
 }
 
+/// Render the oto entries of a word-based Arpasing (ARPAbet English) bank.
+///
+/// Every recording `p1_p2_..._pN` is split into `N` measured units and
+/// contributes the OpenUtau EN Arpasing lookup aliases `- p1`, `p1 p2`,
+/// `p2 p3`, ..., `pN -`. Repeated alias names follow the OREMO base-oto
+/// convention: the first occurrence in the whole bank keeps the plain name
+/// and later occurrences are numbered (`aa r`, `aa r1`, `aa r2`, ...).
+/// Stems that do not parse as ARPAbet streams keep their raw alias with
+/// generic timing.
+fn render_arpasing_specs(rc: &RenderCtx, p: &RenderParams) -> Vec<EntrySpec> {
+    let mut specs: Vec<EntrySpec> = Vec::new();
+    let mut alias_counts: HashMap<String, usize> = HashMap::new();
+    for ctx in rc.contexts {
+        if rc.failed[ctx.wav_index] {
+            continue;
+        }
+        let Some(f) = rc.features[ctx.wav_index].as_ref() else {
+            continue;
+        };
+        let tokens = match crate::otogen_arpasing::parse_arpasing_stem(&ctx.alias_raw) {
+            Some(t) => t,
+            None => {
+                let alias = format_alias_value(
+                    &normalize_alias(&ctx.alias_raw, "sample"),
+                    &rc.opts.suffix,
+                );
+                if alias.is_empty() {
+                    continue;
+                }
+                let t = base_timing(f, false, p, &p.cv_tune);
+                specs.push(EntrySpec {
+                    wav_index: ctx.wav_index,
+                    alias,
+                    timing: t,
+                    priority: 0,
+                    role: TimingRole::Base,
+                });
+                continue;
+            }
+        };
+        let units = segment_mora_audio(f, tokens.len(), p);
+        let dur = f.duration_ms;
+        let clamp = |v: f64, lo: f64, hi: f64| v.clamp(lo, hi.max(lo));
+        let mk = |offset: f64, pre: f64, ov: f64, con: f64, end_play: f64| -> Timing {
+            let offset = offset.max(0.0).min(dur);
+            let pre = clamp(pre, 1.0, (dur - offset).max(1.0));
+            let ov = clamp(ov, 0.0, (dur - offset).max(1.0));
+            let con = clamp(con, pre.min(dur - offset), (dur - offset).max(pre));
+            let cutoff = clamp_cutoff(f, offset, (dur - end_play).max(0.0), con + 40.0);
+            Timing {
+                offset: offset.round() as u32,
+                consonant: con.round() as u32,
+                cutoff,
+                preutterance: pre.round() as u32,
+                overlap: ov.round() as u32,
+            }
+        };
+        // Unique name: plain on first use, then numbered like the OREMO
+        // base oto (`aa r`, `aa r1`, `aa r2`, ...).
+        let push = |specs: &mut Vec<EntrySpec>,
+                        alias_counts: &mut HashMap<String, usize>,
+                        name: String,
+                        timing: Timing,
+                        role: TimingRole| {
+            let alias = format_alias_value(
+                &normalize_alias(&name, "sample"),
+                &rc.opts.suffix,
+            );
+            if alias.is_empty() {
+                return;
+            }
+            let final_alias = match alias_counts.get(&alias) {
+                None => alias.clone(),
+                Some(0) => format!("{alias}1"),
+                Some(n) => format!("{alias}{}", n + 1),
+            };
+            alias_counts
+                .entry(alias.clone())
+                .and_modify(|n| *n += 1)
+                .or_insert(0);
+            specs.push(EntrySpec {
+                wav_index: ctx.wav_index,
+                alias: final_alias,
+                timing,
+                priority: 0,
+                role,
+            });
+        };
+
+        // `- p1`: the note starts at the first unit's onset.
+        {
+            let (s, e) = units[0];
+            let onset = local_voiced_onset_ms(f, s, e)
+                .or_else(|| local_flux_onset_ms(f, s, e))
+                .map(|v| v.clamp(s, e))
+                .unwrap_or((s + 30.0).min(e));
+            let offset = (s - 10.0).max(0.0);
+            let pre = clamp(onset - offset, 30.0, 120.0);
+            let end_play = units.get(1).map(|u| u.1).unwrap_or(e);
+            let t = mk(offset, pre, pre * 0.5, pre + 110.0, end_play + 20.0);
+            push(
+                &mut specs,
+                &mut alias_counts,
+                format!("- {}", tokens[0]),
+                t,
+                TimingRole::SeqOnset,
+            );
+        }
+        // `p_i p_j` for every adjacent pair, anchored at the unit boundary.
+        for k in 0..tokens.len() - 1 {
+            let (s, _) = units[k];
+            let (ns, ne) = units[k + 1];
+            let boundary = ns;
+            let lead = ((boundary - s) * 0.35).clamp(20.0, 90.0);
+            let offset = (boundary - lead).max(s).max(0.0);
+            let pre = clamp(boundary - offset, 25.0, 120.0);
+            let end_play = (ne.min(ns + 420.0) + 20.0).min(dur);
+            let t = mk(offset, pre, pre * 0.5, pre, end_play);
+            push(
+                &mut specs,
+                &mut alias_counts,
+                format!("{} {}", tokens[k], tokens[k + 1]),
+                t,
+                TimingRole::SeqMora,
+            );
+        }
+        // `pN -`: the sustained tail of the last unit.
+        {
+            let (s, e) = units[tokens.len() - 1];
+            let onset = local_voiced_onset_ms(f, s, e)
+                .or_else(|| local_flux_onset_ms(f, s, e))
+                .map(|v| v.clamp(s, e))
+                .unwrap_or((s + 20.0).min(e));
+            let offset = (e - 380.0).max(onset + 40.0).max(s);
+            let pre = clamp(e - offset, 120.0, 330.0);
+            let t = mk(offset, pre, pre * 0.6, pre * 2.1, e + 30.0);
+            push(
+                &mut specs,
+                &mut alias_counts,
+                format!("{} -", tokens[tokens.len() - 1]),
+                t,
+                TimingRole::SeqTrailing,
+            );
+        }
+    }
+    specs
+}
+
 fn render_specs(rc: &RenderCtx, p: &RenderParams) -> Vec<EntrySpec> {
     if rc.kind == OtoType::CvEnglish {
         return render_cv_english_specs(rc, p);
+    }
+    if rc.kind == OtoType::Arpasing {
+        return render_arpasing_specs(rc, p);
     }
     let opts = rc.opts;
     let mut specs: Vec<EntrySpec> = Vec::new();
@@ -3847,9 +4467,9 @@ fn render_specs(rc: &RenderCtx, p: &RenderParams) -> Vec<EntrySpec> {
         let base_t = base_timing(f, has_cons_hint, p, tune);
         let mut base_aliases: Vec<String> = Vec::new();
         match rc.kind {
-            // C+V English banks render through `render_cv_english_specs` and
-            // never reach this Japanese expansion.
-            OtoType::Cv | OtoType::CvEnglish => {
+            // English ARPAbet banks render through their own spec functions
+            // and never reach this Japanese expansion.
+            OtoType::Cv | OtoType::CvEnglish | OtoType::Arpasing => {
                 base_aliases.extend(ctx_base_aliases(ctx, &rc.base_scripts));
             }
             OtoType::Vcv => {
@@ -4014,8 +4634,19 @@ fn segmentation_cost(rc: &RenderCtx, p: &RenderParams) -> f64 {
         if rc.failed[ctx.wav_index] {
             continue;
         }
-        let Some(seq) = &ctx.seq else { continue };
-        if seq.len() < 2 {
+        // Unit streams: Japanese mora sequences and Arpasing ARPAbet
+        // streams both reward boundaries at real energy dips.
+        let unit_count = if let Some(seq) = &ctx.seq {
+            seq.len()
+        } else if rc.kind == OtoType::Arpasing {
+            match crate::otogen_arpasing::parse_arpasing_stem(&ctx.alias_raw) {
+                Some(t) => t.len(),
+                None => continue,
+            }
+        } else {
+            continue;
+        };
+        if unit_count < 2 {
             continue;
         }
         let Some(f) = rc.features[ctx.wav_index].as_ref() else {
@@ -4024,7 +4655,7 @@ fn segmentation_cost(rc: &RenderCtx, p: &RenderParams) -> f64 {
         if f.silent || f.rms.is_empty() || f.peak_rms <= 0.0 || f.frame_ms <= 0.0 {
             continue;
         }
-        let segs = segment_mora_audio(f, seq.len(), p);
+        let segs = segment_mora_audio(f, unit_count, p);
         let n = f.rms.len();
         let rad = p.seg_smooth_radius.max(1);
         let mut smooth = vec![0.0f64; n];
@@ -4037,11 +4668,11 @@ fn segmentation_cost(rc: &RenderCtx, p: &RenderParams) -> f64 {
         let start = segs.first().map(|s| s.0).unwrap_or(0.0);
         let end = segs.last().map(|s| s.1).unwrap_or(f.duration_ms);
         let span = (end - start).max(1.0);
-        let step = span / seq.len() as f64;
+        let step = span / unit_count as f64;
         let half_win = (step * p.seg_half_win_frac)
             .min(p.seg_half_win_cap_ms)
             .max(1.0);
-        for k in 1..seq.len() {
+        for k in 1..unit_count {
             let b = segs[k].0;
             let fi = ((b / f.frame_ms).floor() as usize).min(n - 1);
             let energy = (smooth[fi] / f.peak_rms).clamp(0.0, 1.0);
@@ -4193,7 +4824,9 @@ fn score_specs(rc: &RenderCtx, specs: &[EntrySpec], priors: &CorpusPriors) -> f6
                 }
             }
             TimingRole::SeqOnset => {
-                if let Some(v) = local_voiced_onset_ms(f, off, (off + con + 80.0).min(dur)) {
+                if let Some(v) = local_voiced_onset_ms(f, off, (off + con + 80.0).min(dur))
+                    .or_else(|| local_flux_onset_ms(f, off, (off + con + 80.0).min(dur)))
+                {
                     let err = ((off + con) - (v + 8.0)).abs();
                     ea += 0.25 * (err - 5.0).max(0.0).min(260.0);
                 }
@@ -4332,7 +4965,7 @@ fn generate_as(opts: &Options, kind: OtoType) -> Result<Summary, String> {
     let detected_script = detect_bank_script(root, &candidates);
     // C+V English banks always use ARPAbet phoneme aliases; the Japanese
     // naming choice does not apply to them.
-    let naming = if kind == OtoType::CvEnglish {
+    let naming = if kind.is_arpabet() {
         Naming::English
     } else {
         resolve_naming(opts, detected_script)
@@ -4383,7 +5016,7 @@ fn generate_as(opts: &Options, kind: OtoType) -> Result<Summary, String> {
     // Low effort never scans the Singers folder or any other voicebank.
     // C+V English timing is deterministic (phoneme-category anchors), so it
     // never scans the corpus either.
-    let priors = if opts.effort.uses_learning() && opts.use_corpus && kind != OtoType::CvEnglish {
+    let priors = if opts.effort.uses_learning() && opts.use_corpus && !kind.is_arpabet() {
         otogen_learn::load_priors(root, opts.corpus_dir.as_deref())
     } else {
         CorpusPriors::default()
@@ -4437,6 +5070,8 @@ fn generate_as(opts: &Options, kind: OtoType) -> Result<Summary, String> {
     };
     let learning = if kind == OtoType::CvEnglish {
         "deterministic C+V English timing (phoneme-category anchors)".to_string()
+    } else if kind == OtoType::Arpasing {
+        "measured Arpasing anchors (audio-only; corpus learning off)".to_string()
     } else if !opts.effort.uses_learning() {
         "classic base timing (low effort; corpus learning off)".to_string()
     } else if !opts.use_corpus {
@@ -4553,11 +5188,12 @@ fn generate_as(opts: &Options, kind: OtoType) -> Result<Summary, String> {
             )
         })
         .collect();
+
     let summary = Summary {
         oto_path,
         backup,
         oto_type: kind,
-        naming: if kind == OtoType::CvEnglish {
+        naming: if kind.is_arpabet() {
             "ARPAbet"
         } else {
             naming_label(naming, roma_script)
@@ -4608,15 +5244,17 @@ fn prompt_oto_type(detected: OtoType, reason: &str) -> Result<OtoType, String> {
     println!("  2) VCV   - CV aliases + VCV aliases (e.g. - ka, a ka, i ka, ...)");
     println!("  3) CVVC  - CVVC aliases (e.g. ka, k a, a, - k, a -, ...)");
     println!("  4) C+V   - C+V English / ARPAbet aliases (e.g. - b, b, b -, aa, ar)");
+    println!("  5) Arpasing - word-based ARPAbet English (e.g. - aa, aa iy, k ch, aa -)");
     let default_num = match detected {
         OtoType::Cv => "1",
         OtoType::Vcv => "2",
         OtoType::Cvvc | OtoType::VcvCvvc => "3",
         OtoType::CvEnglish => "4",
+        OtoType::Arpasing => "5",
     };
     loop {
         print!(
-            "Select 1/2/3/4 [{} = {}]: ",
+            "Select 1/2/3/4/5 [{} = {}]: ",
             default_num,
             detected.label()
         );
@@ -4628,7 +5266,7 @@ fn prompt_oto_type(detected: OtoType, reason: &str) -> Result<OtoType, String> {
         if n == 0 {
             println!();
             return Err(
-                "no choice entered; oto.ini was not changed (run again and select 1-4, or pass --type cv|vcv|cvvc|c+v or --yes)"
+                "no choice entered; oto.ini was not changed (run again and select 1-5, or pass --type cv|vcv|cvvc|c+v|arpasing or --yes)"
                     .to_string(),
             );
         }
@@ -4641,7 +5279,7 @@ fn prompt_oto_type(detected: OtoType, reason: &str) -> Result<OtoType, String> {
             other => match parse_type_choice(other) {
                 Ok(k) => return Ok(k),
                 Err(_) => println!(
-                    "Invalid choice '{}'. Please enter 1 (CV), 2 (VCV), 3 (CVVC) or 4 (C+V English).",
+                    "Invalid choice '{}'. Please enter 1 (CV), 2 (VCV), 3 (CVVC), 4 (C+V English) or 5 (Arpasing).",
                     other
                 ),
             },
@@ -4655,9 +5293,10 @@ fn resolve_kind(opts: &Options) -> Result<OtoType, String> {
     }
     if opts.yes {
         // `--yes` uses CV with auto naming, but a confidently detected
-        // C+V English bank must not be rendered with Japanese CV aliases.
+        // English ARPAbet bank must not be rendered with Japanese CV
+        // aliases.
         let (detected, _) = detect_bank_type(opts);
-        if detected == OtoType::CvEnglish {
+        if detected.is_arpabet() {
             return Ok(detected);
         }
         return Ok(OtoType::Cv);
@@ -5068,6 +5707,7 @@ fn print_summary(s: &Summary) {
     if let Some(b) = &s.backup {
         println!("  backup: {}", b.display());
     }
+
     for w in s.skipped.iter().take(8) {
         println!("  skipped: {}", w);
     }
@@ -5133,11 +5773,12 @@ pub fn run_cli(args: &[OsString], drag_drop: bool) -> ExitCode {
                 Ok(k) => k,
                 Err(e) => return prompt_failure(e, show_gui),
             };
-            // C+V English banks use ARPAbet aliases and deterministic
-            // single-pass timing; the Japanese naming choice and the effort
-            // level do not apply, so only the encoding is asked. Japanese
-            // banks keep the classic order: naming, encoding, effort.
-            if kind != OtoType::CvEnglish {
+            // Both English ARPAbet styles use ARPAbet aliases, so the
+            // Japanese naming choice never applies. C+V English is also
+            // single-pass deterministic (no effort question); Arpasing and
+            // Japanese banks keep the classic order: naming, encoding,
+            // effort.
+            if !kind.is_arpabet() {
                 if let Err(e) = resolve_naming_prompt(&mut opts) {
                     return prompt_failure(e, show_gui);
                 }
@@ -7144,6 +7785,182 @@ mod tests {
         o3.dry_run = true;
         o3.report = Some(PathBuf::from("-"));
         assert!(generate_as(&o3, OtoType::Cv).is_ok());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn spectral_flux_locates_the_onset_and_is_effort_independent() {
+        let root = std::env::temp_dir().join("moresampler_rs_otogen_flux_test");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let fs_rate = 44100usize;
+        let mut samples = Vec::new();
+        let lead = fs_rate * 150 / 1000;
+        let body = fs_rate * 250 / 1000;
+        let tail = fs_rate * 100 / 1000;
+        samples.resize(lead, 0.0f32);
+        let mut phase = 0.0f32;
+        for _ in 0..body {
+            phase += 2.0 * std::f32::consts::PI * 220.0 / fs_rate as f32;
+            samples.push(0.6 * phase.sin());
+        }
+        samples.resize(samples.len() + tail, 0.0f32);
+        let path = root.join("aa.wav");
+        crate::audio::write_wav(&path, &samples, fs_rate as u32, 16).unwrap();
+
+        // The flux curve is identical for classic and improved YIN so C+V
+        // timing stays byte-identical across effort levels.
+        let classic = analyze_features(&path, true).unwrap();
+        let improved = analyze_features(&path, false).unwrap();
+        assert_eq!(classic.flux, improved.flux);
+        assert_eq!(classic.flux_vowel_ms, improved.flux_vowel_ms);
+        assert_eq!(classic.flux_onset_ms, improved.flux_onset_ms);
+
+        let fv = classic.flux_vowel_ms.expect("flux vowel onset measured");
+        assert!(
+            (fv - 150.0).abs() < 25.0,
+            "flux vowel onset {} ms, expected near 150 ms",
+            fv
+        );
+        let fo = classic.flux_onset_ms.expect("flux rise measured");
+        assert!(
+            (fo - 150.0).abs() < 35.0,
+            "flux onset {} ms, expected near 150 ms",
+            fo
+        );
+        // Refined passes prefer the flux anchor over the coarse YIN hop.
+        let refined = RenderParams::audio_refined(false);
+        let base = RenderParams::base();
+        assert_eq!(onset_anchor(&classic, &base), classic.voiced_start_ms);
+        let chosen = onset_anchor(&classic, &refined).unwrap();
+        assert!((chosen - fv).abs() < 1e-9);
+        // Spectral flux is silent-safe.
+        let silent = vec![0.0f32; fs_rate / 4];
+        let (flux, _) = spectral_flux(&silent, fs_rate as u32);
+        assert!(flux.iter().all(|&v| v == 0.0));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn arpasing_bank_detects_renders_and_numbers_duplicates() {
+        let root = std::env::temp_dir().join("moresampler_rs_otogen_arpasing_test");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let fs_rate = 44100usize;
+
+        // Synthesize recordings on the reclist grid: each phoneme unit is
+        // ~300 ms (200 voiced + 100 ms dip) so segmentation finds the dips.
+        let unit = |freq: f32| -> Vec<f32> {
+            let mut s = Vec::new();
+            let mut phase = 0.0f32;
+            for i in 0..(fs_rate * 300 / 1000) {
+                phase += 2.0 * std::f32::consts::PI * freq / fs_rate as f32;
+                s.push(if i < fs_rate * 200 / 1000 {
+                    0.5 * phase.sin()
+                } else {
+                    0.0
+                });
+            }
+            s
+        };
+        let stream = |freqs: &[f32]| -> Vec<f32> {
+            let mut s = Vec::new();
+            for (i, &f) in freqs.iter().enumerate() {
+                s.extend(unit(if f > 0.0 { f } else { 200.0 + 17.0 * i as f32 }));
+            }
+            s
+        };
+
+        // Real reclist lines: a vowel chain, a word stream with a repeated
+        // pair (`aa r` appears twice) and a two-token fry-style extra.
+        crate::audio::write_wav(
+            &root.join("aa_aa_iy_aa_er_aa.wav"),
+            &stream(&[220.0, 220.0, 260.0, 220.0, 240.0, 220.0]),
+            fs_rate as u32,
+            16,
+        )
+        .unwrap();
+        crate::audio::write_wav(
+            &root.join("p_aa_r_k_d_aa_r_y_aa_l_k_aa_r_v_w_aa_ch_l_aa_r_jh.wav"),
+            &stream(&[0.0; 22]),
+            fs_rate as u32,
+            16,
+        )
+        .unwrap();
+        crate::audio::write_wav(
+            &root.join("aa_aa.wav"),
+            &stream(&[210.0, 210.0]),
+            fs_rate as u32,
+            16,
+        )
+        .unwrap();
+
+        // Auto-detection: Arpasing, and never C+V English or Japanese.
+        let opts = Options::new_test(root.clone());
+        let (detected, reason) = detect_bank_type(&opts);
+        assert_eq!(detected, OtoType::Arpasing, "{}", reason);
+        // A Japanese bank never detects as Arpasing.
+        let jp = std::env::temp_dir().join("moresampler_rs_otogen_arpasing_jp_test");
+        let _ = fs::remove_dir_all(&jp);
+        fs::create_dir_all(&jp).unwrap();
+        crate::audio::write_wav(&jp.join("ka.wav"), &unit(220.0), fs_rate as u32, 16).unwrap();
+        crate::audio::write_wav(&jp.join("a_ka.wav"), &unit(220.0), fs_rate as u32, 16).unwrap();
+        let jopts = Options::new_test(jp.clone());
+        let (jd, _) = detect_bank_type(&jopts);
+        assert_ne!(jd, OtoType::Arpasing);
+        let _ = fs::remove_dir_all(&jp);
+
+        // Render with default effort (3 passes, DP segmentation on pass 3).
+        let mut o = Options::new_test(root.clone());
+        o.effort = Effort::Default;
+        o.explicit_effort = true;
+        let s = generate_as(&o, OtoType::Arpasing).unwrap();
+        assert_eq!(s.oto_type, OtoType::Arpasing);
+        assert_eq!(s.naming, "ARPAbet");
+        assert_eq!(s.passes, 3);
+        let text = fs::read_to_string(&s.oto_path).unwrap();
+
+        // Vowel chain: - aa, aa aa, aa iy, iy aa, aa er, er aa, aa -
+        for needle in ["- aa,", "aa aa,", "aa iy,", "iy aa,", "aa er,", "er aa,", "aa -,"] {
+            assert!(text.contains(needle), "missing {needle} in:\n{text}");
+        }
+        // Word stream: the repeated `aa r` pair is numbered like the OREMO
+        // base oto (first plain, second `aa r1`).
+        assert!(text.contains("p aa,"), "{text}");
+        assert!(text.contains("aa r,"), "{text}");
+        assert!(text.contains("aa r1,"), "{text}");
+        assert!(text.contains("jh -,"), "{text}");
+        // Fry-style extra still contributes its pair.
+        assert!(text.contains("aa aa,"), "{text}");
+        // Aliases are exact ARPAbet pair names; no Japanese mora output.
+        assert!(!text.contains("ka,"), "{text}");
+
+        // Low effort (base pass, greedy segmentation) still renders a
+        // complete alias set: determinism of the alias plan.
+        let mut lo = Options::new_test(root.clone());
+        lo.effort = Effort::Low;
+        let s2 = generate_as(&lo, OtoType::Arpasing).unwrap();
+        assert_eq!(s2.entries, s.entries);
+        assert_eq!(s2.passes, 1);
+        let low_text = fs::read_to_string(&s2.oto_path).unwrap();
+        for needle in ["- aa,", "aa iy,", "p aa,", "aa r1,", "jh -,"] {
+            assert!(low_text.contains(needle), "low missing {needle}");
+        }
+
+        // Every timing row parses and is plausible.
+        for line in low_text.lines() {
+            let rest = line.split('=').nth(1).unwrap();
+            let f: Vec<i64> = rest
+                .split(',')
+                .skip(1)
+                .map(|v| v.trim().parse().unwrap())
+                .collect();
+            assert_eq!(f.len(), 5, "{line}");
+            assert!(f[3] >= 1, "preutterance > 0: {line}");
+            assert!(f[0] + f[1] as i64 <= 22 * 300 + 400, "{line}");
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

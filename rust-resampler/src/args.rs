@@ -77,14 +77,16 @@ pub fn usage_text() -> &'static str {
            present (wav_file,alias[,alias...]), ignores unrelated files, backs\n\
            up an existing oto.ini to oto.ini.bak and writes oto.ini.\n\
            Otogen auto-detects the likely bank type and alias script, then\n\
-           asks for CV / VCV / CVVC / C+V English and alias naming before\n\
+           asks for CV / VCV / CVVC / C+V English / Arpasing and alias naming before\n\
            rendering oto.ini. Naming choices: 1) Romaji, 2) Hiragana,\n\
            3) Katakana, 4) RMJ+HRNG (Romaji+Hiragana),\n\
-           5) RMJ_HRNG+KTNK (3 scripts). C+V English: ARPAbet, only encoding asked.\n\
+           5) RMJ_HRNG+KTNK (3 scripts). English ARPAbet banks (C+V and Arpasing):\n\
+                                        ARPAbet aliases, only encoding asked\n\
+                                        (Arpasing also asks the effort level).\n\
            Multi-mora names separated by \"-\", \"_\" or \"/\" are split into\n\
            moras and rendered as CV, VCV or CVVC sequence entries.\n\
            Otogen options (all optional; explicit flags skip the question):\n\
-             --type cv|vcv|cvvc|c+v|auto   render without asking; auto asks\n\
+             --type cv|vcv|cvvc|c+v|arpasing|auto   render without asking; auto asks\n\
              --format auto|romaji|hiragana|katakana|kunrei|english|\n\
                       romaji_hiragana|romaji_hiragana_katakana|all|1|2|3\n\
                                        alias naming / script (1/2/3 = legacy\n\

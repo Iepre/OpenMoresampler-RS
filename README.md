@@ -136,9 +136,9 @@ python rust-resampler\tests\probes\run_probes.py
 ```
 
 The probes cover the classic low-effort identity hash, the resampler DSP path
-and `.rsr` cache, otogen end-to-end (CV/VCV/CVVC/C+V English), the native
-wavtool, and the C+V English workflow; they need only Python 3 and the built
-executable.
+and `.rsr` cache, otogen end-to-end (CV/VCV/CVVC/C+V English/Arpasing), the
+native wavtool, and the English ARPAbet workflows; they need only Python 3
+and the built executable.
 
 ## Usage
 
@@ -186,6 +186,7 @@ moresampler-rs.exe "D:\voicebank" --type cvvc --effort custom=5 --yes
 moresampler-rs.exe "D:\voicebank" --type vcv --encoding shift_jis --yes
 moresampler-rs.exe "D:\voicebank" --type vcv --encoding auto --yes
 moresampler-rs.exe "D:\voicebank" --type c+v --yes
+moresampler-rs.exe "D:\voicebank" --type arpasing --yes
 moresampler-rs.exe "D:\voicebank" --type cvvc --dry-run --report -
 moresampler-rs.exe "D:\voicebank" --type cvvc --yes --report report.json
 ```
@@ -218,7 +219,8 @@ Choose the oto.ini type to render:
   2) VCV   - CV aliases + VCV aliases (e.g. - ka, a ka, i ka, ...)
   3) CVVC  - CVVC aliases (e.g. ka, k a, a, - k, a -, ...)
   4) C+V   - C+V English / ARPAbet aliases (e.g. - b, b, b -, aa, ar)
-Select 1/2/3/4 [3 = CVVC]:
+  5) Arpasing - word-based ARPAbet English (e.g. - aa, aa iy, k ch, aa -)
+Select 1/2/3/4/5 [3 = CVVC]:
 
 Choose how generated aliases are named:
   1) Romaji        - ka, shi, ... (ti = てぃ, di = でぃ, ...)
@@ -242,21 +244,24 @@ Choose otogen effort level:
 Select 1/2/3/4 [2 = Default]:
 ```
 
-Enter `1`/`cv`, `2`/`vcv`, `3`/`cvvc`, `4`/`c+v`, or press Enter to accept
-the detected type; then enter `1`..`5` (or `rmj+hrng`, `rmj_hrng+ktnk`,
-`koon`, ...) or press Enter to accept the detected naming; then choose the
-encoding (`1`/`2`/`3`, Enter = Auto) and the effort (`1`..`4`, Enter =
-Default; `custom` then asks for the pass count, Enter = 5). C+V English banks
-use ARPAbet aliases with deterministic single-pass timing, so the naming and
-effort questions are skipped and only the encoding is asked. `q` at any
-prompt cancels with exit code 0 without changing `oto.ini`; closing stdin
-(EOF) cancels with an error and also leaves `oto.ini` unchanged. Pass
-`--type cv|vcv|cvvc|c+v` (or `--vcv` / `--cvvc`) to skip the type question,
-`--format ...` / `--naming N` to skip the naming question, `--encoding ...`
-to skip the encoding question and `--effort ...` / `--passes N` to skip the
-effort question, or `--yes` for a non-interactive run that uses CV, auto
-encoding and Default effort (an auto-detected C+V English bank keeps C+V
-English). `--type auto` keeps auto-detection and still asks.
+Enter `1`/`cv`, `2`/`vcv`, `3`/`cvvc`, `4`/`c+v`, `5`/`arpasing`, or press
+Enter to accept the detected type; then enter `1`..`5` (or `rmj+hrng`,
+`rmj_hrng+ktnk`, `koon`, ...) or press Enter to accept the detected naming;
+then choose the encoding (`1`/`2`/`3`, Enter = Auto) and the effort
+(`1`..`4`, Enter = Default; `custom` then asks for the pass count, Enter =
+5). C+V English banks use ARPAbet aliases with deterministic single-pass
+timing, so the naming and effort questions are skipped and only the encoding
+is asked. Arpasing banks use ARPAbet aliases too, skip the naming question,
+but still ask for the effort level (1/3/7 passes refine the measured unit
+boundaries; corpus learning stays off). `q` at any prompt cancels with exit
+code 0 without changing `oto.ini`; closing stdin (EOF) cancels with an error
+and also leaves `oto.ini` unchanged. Pass `--type cv|vcv|cvvc|c+v|arpasing`
+(or `--vcv` / `--cvvc`) to skip the type question, `--format ...` /
+`--naming N` to skip the naming question, `--encoding ...` to skip the
+encoding question and `--effort ...` / `--passes N` to skip the effort
+question, or `--yes` for a non-interactive run that uses CV, auto encoding
+and Default effort (an auto-detected English ARPAbet bank keeps its type:
+C+V English or Arpasing). `--type auto` keeps auto-detection and still asks.
 `--format auto` (default) detects Hiragana/Katakana/Romaji aliases from
 `index.csv`, filenames and an existing `oto.ini`; `--format` also accepts
 `katakana`, `kunrei`/`koon`, `romaji_hiragana` and
@@ -290,11 +295,12 @@ moresampler-rs.exe --selftest
 | `rust-resampler/src/audio.rs` | WAV/AIFF I/O and sinc sample-rate conversion |
 | `rust-resampler/src/dsp.rs` | YIN F0 analysis + clarity, `.rsr` analysis cache, time mapping, TD-PSOLA, normalisation |
 | `rust-resampler/src/effects.rs` | FFT/STFT filter effects, breath/growl/distortion, low-pass |
-| `rust-resampler/src/otogen.rs` | Native Rust otogen: CV/VCV/CVVC + C+V English, naming, encoding and effort prompts, bank-type/script auto-detection, continuous multi-mora rendering, recursive WAV scan, `index.csv`, timing analysis, output encoding, backup, drag-and-drop message box |
+| `rust-resampler/src/otogen.rs` | Native Rust otogen: CV/VCV/CVVC + C+V English + Arpasing, naming, encoding and effort prompts, bank-type/script auto-detection, continuous multi-mora rendering, recursive WAV scan, `index.csv`, timing analysis (RMS/YIN/spectral-flux), output encoding, backup, drag-and-drop message box |
 | `rust-resampler/src/otogen_english.rs` | C+V English (ARPAbet) stem parser, phonemizer alias plans and strong/weak bank detection score |
+| `rust-resampler/src/otogen_arpasing.rs` | Arpasing (word-based ARPAbet English) token vocabulary, `_`-joined stream parser and bank detection score |
 | `rust-resampler/src/otogen_mora.rs` | 260-entry Japanese mora table (incl. extended glide rows): kana/romaji conversion, CVVC/VCV token parsing, and `-`/`_`/`/` + pure-kana mora-sequence parsing |
 | `rust-resampler/src/cp932.rs` | Built-in Shift_JIS / Windows-31J (CP932) codec for `oto.ini` encode/decode |
-| `rust-resampler/tests/probes/` | End-to-end probes (`classic_identity.py`, wavtool, C+V English, otogen, `.rsr` cache) and `run_probes.py` |
+| `rust-resampler/tests/probes/` | End-to-end probes (`classic_identity.py`, wavtool, C+V English, Arpasing, otogen, `.rsr` cache) and `run_probes.py` |
 | `rust-resampler/README.md` | Full English documentation |
 | `rust-resampler/moreconfig.txt` | Sample configuration file (all lines commented = defaults) |
 
@@ -318,19 +324,29 @@ release.
 - The native wavtool mixes overlapping notes additively (like
   wavtool-yawu / presamp) rather than with the C core's LMIX spectral
   crossfade; it does not read or write `.llsm.tmp` data packs.
-- Native otogen uses a lightweight RMS/YIN timing analysis plus
+- Native otogen uses a lightweight RMS/YIN/spectral-flux timing analysis plus
   filename/`index.csv` Japanese mora expansion; it does not replicate the
   original C core's HSMM/G2P forced alignment, so other non-Japanese aliases
   are written as base entries only and timing values are estimates. C+V
   English banks get their ARPAbet phonemizer aliases (`- C`/`C`/`C -`, `_C`,
   `- V`/`V`/`V -`, `V-`, `V C`, compact `ar`/`aen` families) with
   deterministic single-pass timing estimated from each take's envelope,
-  voiced onset and final-consonant position; the optional `oo`/`ux` extras
-  are not emitted and effort/corpus learning do not apply. Continuous
-  multi-mora recordings are split by uniform beats snapped to RMS dips.
-  Bank type/script auto-detection is heuristic and only a prompt suggestion;
-  the user must still confirm CV / VCV / CVVC / C+V before `oto.ini` is
-  written (or pass `--yes` / `--type`).
+  voiced onset, spectral-flux peak and final-consonant position; the optional
+  `oo`/`ux` extras are not emitted and effort/corpus learning do not apply.
+  Arpasing banks get measured `- p1`, `p1 p2`, ..., `pN -` entries with
+  OREMO-style duplicate numbering and audio-measured unit boundaries (no
+  HSMM/forced alignment and no corpus learning; effort selects the number of
+  refinement passes). Continuous multi-mora recordings are split by uniform
+  beats snapped to RMS dips (refined Arpasing passes use dynamic-programming
+  boundary placement). Bank type/script auto-detection is heuristic and only
+  a prompt suggestion; the user must still confirm CV / VCV / CVVC / C+V
+  English / Arpasing before `oto.ini` is written (or pass `--yes` / `--type`).
+
+## License
+
+MIT License (see [`LICENSE`](LICENSE)). The crate has no third-party
+dependencies; any optional dependency added in the future must use a
+MIT-compatible license so the project can remain MIT-licensed.
 
 ## Acknowledgements
 
