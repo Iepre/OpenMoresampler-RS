@@ -7,9 +7,10 @@ repository. Claude Code users: the same guidance applies (see `CLAUDE.md`).
 
 OpenMoresampler-RS (`moresampler-rs`) is a native 64-bit UTAU / OpenUtau
 resampler, wavtool and automatic `oto.ini` generator (otogen) written in Rust
-with zero crate dependencies. This repository contains only the Rust source;
-the legacy C core and other helper binaries are not part of it. The project
-is MIT-licensed (root `LICENSE`, `license = "MIT"` in `Cargo.toml`).
+with a small set of MIT/Apache-2.0 crate dependencies (`rustfft`, `realfft`,
+`encoding_rs`, `rayon`, `lexopt`). This repository contains only the Rust
+source; the legacy C core and other helper binaries are not part of it. The
+project is MIT-licensed (root `LICENSE`, `license = "MIT"` in `Cargo.toml`).
 
 ## Commands
 
@@ -17,7 +18,7 @@ All commands run inside `rust-resampler/`:
 
 - Build release binary: `cargo build --release`
   → `rust-resampler/target/release/moresampler-rs.exe`
-- Run all tests: `cargo test` (86 tests)
+- Run all tests: `cargo test` (88 tests)
 - Run end-to-end probes: `python tests/probes/run_probes.py`
 - DSP self-test: `cargo run --release -- --selftest`
 - Print version: `cargo run --release -- --version`
@@ -48,16 +49,21 @@ All commands run inside `rust-resampler/`:
 | `rust-resampler/src/otogen_english.rs` | C+V English (ARPAbet) stem parser, alias plans, strong/weak bank detection score |
 | `rust-resampler/src/otogen_arpasing.rs` | Arpasing (word-based ARPAbet English) token vocabulary, `_`-joined stream parser, bank detection score |
 | `rust-resampler/src/otogen_learn.rs` | Read-only timing priors from the OpenUtau Singers corpus |
-| `rust-resampler/src/cp932.rs` | Built-in Shift_JIS / Windows-31J (CP932) codec |
+| `rust-resampler/src/cp932.rs` | Shift_JIS / Windows-31J (CP932) codec (`encoding_rs`, strict semantics, U+3094 extension) |
 | `rust-resampler/tests/probes/` | End-to-end probes (classic identity, wavtool, C+V English, Arpasing, otogen, `.rsr` cache) |
 | `rust-resampler/tools/compare.py` | A/B comparison helper for rendered samples |
 
 ## Conventions
 
-- **Zero dependencies, MIT-compatible**: never add entries to `[dependencies]`
-  in `Cargo.toml`; everything must stay pure Rust with no crates. If a
-  third-party crate is ever added, it must be MIT-compatible and attributed
-  so the project remains MIT-licensed.
+- **MIT-compatible dependencies only**: `[dependencies]` currently holds
+  `rustfft` (MIT/Apache-2.0), `realfft` (MIT), `encoding_rs`
+  (Apache-2.0/MIT/BSD-3-Clause), `rayon` (MIT/Apache-2.0) and `lexopt` (MIT).
+  Any new crate must be MIT-compatible, attributed in the README dependency
+  table, and must not make the project license more restrictive.
+- **CP932 compatibility**: the `encoding_rs` WHATWG table is authoritative,
+  with a local U+3094 (ゔ, 0x82F5) mapping because the WHATWG index omits it
+  while OpenUtau banks use it. Keep strict encode/decode semantics (first
+  unmappable char on encode, `None` on malformed/C1 bytes on decode).
 - **Language**: code, comments, commit messages and documentation are in
   English.
 - **Compatibility guarantee**: `--effort low` (1 render pass) must produce
@@ -74,8 +80,11 @@ All commands run inside `rust-resampler/`:
   refinement passes (including DP segmentation from pass 6) run.
 - **Spectral-flux timing**: the 5 ms spectral-flux onset curve must be
   computed identically for classic and improved YIN (C+V English relies on it
-  for the same output at every effort level); `flux_vowel_ms` / `flux_onset_ms`
-  only feed refined passes and C+V, never the classic base pass.
+  for the same output at every effort level). In `onset_anchor`/
+  `scoring_anchor` the YIN vowel-body onset stays primary (VCV/CVVC timing
+  depends on it); the flux peak is only a fallback there, while C+V English
+  and Arpasing snap to flux explicitly. Never feed flux into the classic
+  base pass.
 - **Encoding safety**: writing `oto.ini` in Shift_JIS must fail cleanly when
   a character cannot be encoded in CP932 — no partial write, keep the old
   `oto.ini` and its `.bak` untouched.

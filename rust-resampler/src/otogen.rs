@@ -753,24 +753,13 @@ fn parse_type_choice(a: &str) -> Result<OtoType, String> {
     }
 }
 
-fn take_value(
-    inline: Option<&str>,
-    args: &[OsString],
-    i: &mut usize,
-    name: &str,
-) -> Result<String, String> {
-    if let Some(v) = inline {
-        return Ok(v.to_string());
-    }
-    if *i + 1 >= args.len() {
-        return Err(format!("{} needs a value", name));
-    }
-    *i += 1;
-    Ok(args[*i].to_string_lossy().into_owned())
-}
-
 /// Parse otogen arguments. `args[0]` must be the voicebank directory.
+///
+/// Option scanning uses `lexopt` (long options, `--name=value`, `--name
+/// value`, and the `-y` short flag); the value grammar and error text stay
+/// the same as the previous hand-written parser.
 pub fn parse_options(args: &[OsString]) -> Result<Parsed, String> {
+    use lexopt::Arg;
     if args.is_empty() {
         return Err("otogen needs a voicebank directory".to_string());
     }
@@ -786,149 +775,213 @@ pub fn parse_options(args: &[OsString]) -> Result<Parsed, String> {
         ));
     }
     let mut opts = Options::new(dir);
-    let mut i = 1usize;
-    while i < args.len() {
-        let a = args[i].to_string_lossy().into_owned();
-        if a == "--help" || a == "-h" {
-            return Ok(Parsed::Help);
-        }
-        if a == "--yes" || a == "-y" {
-            opts.yes = true;
-            i += 1;
-            continue;
-        }
-        if !a.starts_with("--") {
-            return Err(format!("unexpected argument '{}'", a));
-        }
-        let (key, inline) = match a.split_once('=') {
-            Some((k, v)) => (k, Some(v)),
-            None => (a.as_str(), None),
-        };
-        match key {
-            "--type" | "--oto-type" => {
-                let v = take_value(inline, args, &mut i, "--type")?;
-                if v.trim().eq_ignore_ascii_case("auto") {
-                    opts.explicit_type = None;
-                } else {
-                    opts.explicit_type = Some(parse_type_choice(&v)?);
+    let mut parser = lexopt::Parser::from_args(&args[1..]);
+    // Pending option that may carry an optional numeric style value
+    // (`--vcv [N]`, `--cvvc [N]`): resolved when the next token arrives
+    // (a bare value applies the style; any other option ends it).
+    let mut pending_style: Option<&'static str> = None;
+    loop {
+        match parser.next() {
+            Ok(Some(Arg::Long("help"))) | Ok(Some(Arg::Short('h'))) => return Ok(Parsed::Help),
+            // A bare value directly after `--vcv` / `--cvvc` is that
+            // option's optional style argument.
+            Ok(Some(Arg::Value(v))) if pending_style.is_some() => {
+                let raw = v.to_string_lossy().into_owned();
+                match pending_style.take() {
+                    Some("vcv") => opts.vcv_alias = Some(parse_bool_choice(&raw)?),
+                    _ => opts.cvvc_alias = Some(parse_alias_choice(&raw, CVVC_STYLE_MAX)?),
                 }
+                continue;
             }
-            "--format" => {
-                let v = take_value(inline, args, &mut i, "--format")?;
-                let lv = v.trim().to_ascii_lowercase();
-                if lv == "auto" {
-                    opts.format = lv;
-                } else if matches!(
-                    lv.as_str(),
-                    "hiragana" | "romaji" | "english" | "1" | "2" | "3"
-                ) {
-                    // Legacy spellings keep their historical meaning:
-                    // 1 = hiragana, 2 = romaji, 3 = english.
-                    opts.format = lv;
-                } else if let Some(n) = Naming::from_format(&lv) {
-                    opts.format = n.canonical_format().to_string();
-                } else {
-                    return Err(format!(
-                        "invalid format option '{}' (expected auto, romaji, hiragana, katakana, kunrei, english, romaji_hiragana, romaji_hiragana_katakana, or legacy 1/2/3)",
-                        v
-                    ));
-                }
+
+            Ok(Some(Arg::Short('y'))) | Ok(Some(Arg::Long("yes"))) => {
+                opts.yes = true;
             }
-            "--naming" | "--alias-naming" => {
-                let v = take_value(inline, args, &mut i, "--naming")?;
-                opts.format = match Naming::from_naming_option(&v)? {
-                    Some(n) => n.canonical_format().to_string(),
-                    None => "auto".to_string(),
+            Ok(Some(Arg::Long(name))) => {
+                pending_style = None;
+                let name: &'static str = match name {
+                    "type" | "oto-type" => "type",
+                    "format" => "format",
+                    "naming" | "alias-naming" => "naming",
+                    "overwrite" => "overwrite",
+                    "update" => "update",
+                    "no-vcv" => "no-vcv",
+                    "vcv" => "vcv",
+                    "vcv-alias" => "vcv-alias",
+                    "no-cvvc" => "no-cvvc",
+                    "cvvc" => "cvvc",
+                    "cvvc-alias" => "cvvc-alias",
+                    "exclude" => "exclude",
+                    "no-exclude" => "no-exclude",
+                    "rename" => "rename",
+                    "no-rename" => "no-rename",
+                    "suffix" => "suffix",
+                    "effort" => "effort",
+                    "passes" | "render-passes" => "passes",
+                    "encoding" | "oto-encoding" | "output-encoding" => "encoding",
+                    "corpus" => "corpus",
+                    "no-corpus" => "no-corpus",
+                    "dry-run" => "dry-run",
+                    "report" => "report",
+                    other => return Err(format!("unknown otogen option '--{}'", other)),
                 };
-            }
-            "--overwrite" => opts.update = false,
-            "--update" => opts.update = true,
-            "--no-vcv" => opts.vcv_flag = Some(false),
-            "--vcv" => {
-                opts.vcv_flag = Some(true);
-                if let Some(v) = inline {
-                    opts.vcv_alias = Some(parse_bool_choice(v)?);
-                } else if i + 1 < args.len() {
-                    let nv = args[i + 1].to_string_lossy().into_owned();
-                    if !nv.starts_with('-') {
-                        opts.vcv_alias = Some(parse_bool_choice(&nv)?);
-                        i += 1;
+                // A style flag followed by another option (or end of input)
+                // simply has no explicit style value.
+                let value = |parser: &mut lexopt::Parser| -> Result<String, String> {
+                    parser
+                        .value()
+                        .map(|v| v.to_string_lossy().into_owned())
+                        .map_err(|_| format!("--{} needs a value", name))
+                };
+                match name {
+                    "type" => {
+                        let v = value(&mut parser)?;
+                        if v.trim().eq_ignore_ascii_case("auto") {
+                            opts.explicit_type = None;
+                        } else {
+                            opts.explicit_type = Some(parse_type_choice(&v)?);
+                        }
                     }
-                }
-            }
-            "--vcv-alias" => {
-                let v = take_value(inline, args, &mut i, "--vcv-alias")?;
-                opts.vcv_alias = Some(parse_bool_choice(&v)?);
-                opts.vcv_flag = Some(true);
-            }
-            "--no-cvvc" => opts.cvvc_flag = Some(false),
-            "--cvvc" => {
-                opts.cvvc_flag = Some(true);
-                if let Some(v) = inline {
-                    opts.cvvc_alias = Some(parse_alias_choice(v, CVVC_STYLE_MAX)?);
-                } else if i + 1 < args.len() {
-                    let nv = args[i + 1].to_string_lossy().into_owned();
-                    if !nv.starts_with('-') {
-                        opts.cvvc_alias = Some(parse_alias_choice(&nv, CVVC_STYLE_MAX)?);
-                        i += 1;
+                    "format" => {
+                        let v = value(&mut parser)?;
+                        let lv = v.trim().to_ascii_lowercase();
+                        if lv == "auto" {
+                            opts.format = lv;
+                        } else if matches!(
+                            lv.as_str(),
+                            "hiragana" | "romaji" | "english" | "1" | "2" | "3"
+                        ) {
+                            // Legacy spellings keep their historical meaning:
+                            // 1 = hiragana, 2 = romaji, 3 = english.
+                            opts.format = lv;
+                        } else if let Some(n) = Naming::from_format(&lv) {
+                            opts.format = n.canonical_format().to_string();
+                        } else {
+                            return Err(format!(
+                                "invalid format option '{}' (expected auto, romaji, hiragana, katakana, kunrei, english, romaji_hiragana, romaji_hiragana_katakana, or legacy 1/2/3)",
+                                v
+                            ));
+                        }
                     }
+                    "naming" => {
+                        let v = value(&mut parser)?;
+                        opts.format = match Naming::from_naming_option(&v)? {
+                            Some(n) => n.canonical_format().to_string(),
+                            None => "auto".to_string(),
+                        };
+                    }
+                    "overwrite" => {
+                        opts.update = false;
+                    }
+                    "update" => {
+                        opts.update = true;
+                    }
+                    "no-vcv" => {
+                        opts.vcv_flag = Some(false);
+                    }
+                    "vcv" => {
+                        opts.vcv_flag = Some(true);
+                        if let Some(v) = parser.optional_value() {
+                            opts.vcv_alias = Some(parse_bool_choice(&v.to_string_lossy())?);
+                        } else {
+                            pending_style = Some("vcv");
+                        }
+                    }
+                    "vcv-alias" => {
+                        let v = value(&mut parser)?;
+                        opts.vcv_alias = Some(parse_bool_choice(&v)?);
+                        opts.vcv_flag = Some(true);
+                    }
+                    "no-cvvc" => {
+                        opts.cvvc_flag = Some(false);
+                    }
+                    "cvvc" => {
+                        opts.cvvc_flag = Some(true);
+                        if let Some(v) = parser.optional_value() {
+                            opts.cvvc_alias =
+                                Some(parse_alias_choice(&v.to_string_lossy(), CVVC_STYLE_MAX)?);
+                        } else {
+                            pending_style = Some("cvvc");
+                        }
+                    }
+                    "cvvc-alias" => {
+                        let v = value(&mut parser)?;
+                        opts.cvvc_alias = Some(parse_alias_choice(&v, CVVC_STYLE_MAX)?);
+                        opts.cvvc_flag = Some(true);
+                    }
+                    "exclude" => {
+                        opts.exclude = true;
+                    }
+                    "no-exclude" => {
+                        opts.exclude = false;
+                    }
+                    "rename" => {
+                        opts.rename = true;
+                    }
+                    "no-rename" => {
+                        opts.rename = false;
+                    }
+                    "suffix" => {
+                        opts.suffix = value(&mut parser)?;
+                    }
+                    "effort" => {
+                        let v = value(&mut parser)?;
+                        let lv = v.trim().to_ascii_lowercase();
+                        if lv == "custom" {
+                            opts.effort = Effort::Custom(DEFAULT_CUSTOM_PASSES);
+                            opts.explicit_effort = true;
+                            opts.custom_passes_pending = true;
+                        } else {
+                            opts.effort = Effort::parse(&v)?;
+                            opts.explicit_effort = true;
+                            opts.custom_passes_pending = false;
+                        }
+                    }
+                    "passes" => {
+                        let v = value(&mut parser)?;
+                        let n = Effort::parse_pass_count(&v)?;
+                        opts.effort = Effort::Custom(n);
+                        opts.explicit_effort = true;
+                        opts.custom_passes_pending = false;
+                    }
+                    "encoding" => {
+                        let v = value(&mut parser)?;
+                        opts.encoding = EncodingMode::parse(&v)?;
+                        opts.explicit_encoding = true;
+                    }
+                    "corpus" => {
+                        let v = value(&mut parser)?;
+                        opts.corpus_dir = Some(PathBuf::from(v));
+                        opts.use_corpus = true;
+                    }
+                    "no-corpus" => {
+                        opts.use_corpus = false;
+                    }
+                    "dry-run" => {
+                        opts.dry_run = true;
+                    }
+                    "report" => {
+                        let v = value(&mut parser)?;
+                        opts.report = Some(PathBuf::from(v));
+                    }
+                    _ => unreachable!(),
                 }
             }
-            "--cvvc-alias" => {
-                let v = take_value(inline, args, &mut i, "--cvvc-alias")?;
-                opts.cvvc_alias = Some(parse_alias_choice(&v, CVVC_STYLE_MAX)?);
-                opts.cvvc_flag = Some(true);
+            Ok(Some(Arg::Short(c))) => {
+                return Err(format!("unexpected argument '-{}'", c));
             }
-            "--exclude" => opts.exclude = true,
-            "--no-exclude" => opts.exclude = false,
-            "--rename" => opts.rename = true,
-            "--no-rename" => opts.rename = false,
-            "--suffix" => {
-                opts.suffix = take_value(inline, args, &mut i, "--suffix")?;
+            Ok(Some(Arg::Value(v))) => {
+                return Err(format!("unexpected argument '{}'", v.to_string_lossy()));
             }
-            "--effort" => {
-                let v = take_value(inline, args, &mut i, "--effort")?;
-                let lv = v.trim().to_ascii_lowercase();
-                if lv == "custom" {
-                    opts.effort = Effort::Custom(DEFAULT_CUSTOM_PASSES);
-                    opts.explicit_effort = true;
-                    opts.custom_passes_pending = true;
-                } else {
-                    opts.effort = Effort::parse(&v)?;
-                    opts.explicit_effort = true;
-                    opts.custom_passes_pending = false;
-                }
+            Ok(None) => break,
+            Err(lexopt::Error::UnexpectedOption(opt)) => {
+                return Err(format!("unknown otogen option '{}'", opt));
             }
-            "--passes" | "--render-passes" => {
-                let v = take_value(inline, args, &mut i, "--passes")?;
-                let n = Effort::parse_pass_count(&v)?;
-                opts.effort = Effort::Custom(n);
-                opts.explicit_effort = true;
-                opts.custom_passes_pending = false;
+            Err(lexopt::Error::MissingValue { .. }) => {
+                return Err("option needs a value".to_string());
             }
-            "--encoding" | "--oto-encoding" | "--output-encoding" => {
-                let v = take_value(inline, args, &mut i, "--encoding")?;
-                opts.encoding = EncodingMode::parse(&v)?;
-                opts.explicit_encoding = true;
-            }
-            "--corpus" => {
-                let v = take_value(inline, args, &mut i, "--corpus")?;
-                opts.corpus_dir = Some(PathBuf::from(v));
-                opts.use_corpus = true;
-            }
-            "--no-corpus" => {
-                opts.use_corpus = false;
-            }
-            "--dry-run" => {
-                opts.dry_run = true;
-            }
-            "--report" => {
-                let v = take_value(inline, args, &mut i, "--report")?;
-                opts.report = Some(PathBuf::from(v));
-            }
-            _ => return Err(format!("unknown otogen option '{}'", key)),
+            Err(e) => return Err(e.to_string()),
         }
-        i += 1;
     }
     Ok(Parsed::Run(opts))
 }
@@ -1480,55 +1533,9 @@ struct AudioFeatures {
     f0: Vec<f32>,
 }
 
-/// In-place iterative radix-2 FFT. `re` and `im` must have the same power-of-two
-/// length. Used only for the spectral-flux onset curve (no extra crates).
-fn fft_radix2(re: &mut [f32], im: &mut [f32]) {
-    let n = re.len();
-    if n < 2 || n != im.len() || !n.is_power_of_two() {
-        return;
-    }
-    let mut j = 0usize;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while j & bit != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j ^= bit;
-        if i < j {
-            re.swap(i, j);
-            im.swap(i, j);
-        }
-    }
-    let mut len = 2usize;
-    while len <= n {
-        let ang = -2.0 * std::f32::consts::PI / len as f32;
-        let (w_re, w_im) = (ang.cos(), ang.sin());
-        let half = len / 2;
-        let mut i = 0usize;
-        while i < n {
-            let (mut cur_re, mut cur_im) = (1.0f32, 0.0f32);
-            for k in 0..half {
-                let a = i + k;
-                let b = a + half;
-                let tr = re[b] * cur_re - im[b] * cur_im;
-                let ti = re[b] * cur_im + im[b] * cur_re;
-                re[b] = re[a] - tr;
-                im[b] = im[a] - ti;
-                re[a] += tr;
-                im[a] += ti;
-                let next_re = cur_re * w_re - cur_im * w_im;
-                cur_im = cur_re * w_im + cur_im * w_re;
-                cur_re = next_re;
-            }
-            i += len;
-        }
-        len <<= 1;
-    }
-}
-
 /// Positive spectral flux per 5 ms frame: log band-energy rises summed over
-/// log-spaced bands (60 Hz - 8 kHz), normalized to [0, 1].
+/// log-spaced bands (60 Hz - 8 kHz), normalized to [0, 1]. Uses the `realfft`
+/// half-spectrum FFT plan (cached once) so analysis stays fast on large banks.
 fn spectral_flux(samples: &[f32], fs: u32) -> (Vec<f32>, f64) {
     const N: usize = 512;
     const BANDS: usize = 32;
@@ -1556,34 +1563,36 @@ fn spectral_flux(samples: &[f32], fs: u32) -> (Vec<f32>, f64) {
             0.5 - 0.5 * x.cos()
         })
         .collect();
+    let mut planner = realfft::RealFftPlanner::<f32>::new();
+    let r2c = planner.plan_fft_forward(N);
+    let mut input = r2c.make_input_vec();
+    let mut spectrum = r2c.make_output_vec();
     let nflux = samples.len() / hop + 1;
     let half = (N / 2) as isize;
     let mut flux = vec![0.0f32; nflux];
     let mut prev = vec![0.0f32; BANDS + 1];
     let mut cur = vec![0.0f32; BANDS + 1];
-    let mut re = vec![0.0f32; N];
-    let mut im = vec![0.0f32; N];
     for (fi, out) in flux.iter_mut().enumerate() {
         let center = (fi * hop) as isize;
         let start = center - half;
         for i in 0..N {
             let idx = start + i as isize;
-            re[i] = if idx >= 0 && (idx as usize) < samples.len() {
+            input[i] = if idx >= 0 && (idx as usize) < samples.len() {
                 samples[idx as usize] * window[i]
             } else {
                 0.0
             };
-            im[i] = 0.0;
         }
-        fft_radix2(&mut re, &mut im);
+        if r2c.process(&mut input, &mut spectrum).is_err() {
+            return (Vec::new(), hop_ms);
+        }
         cur.fill(0.0);
-        for b in 0..=N / 2 {
+        for (b, c) in spectrum.iter().enumerate() {
             let band = band_of[b];
             if band == 0 {
                 continue;
             }
-            let mag = (re[b] * re[b] + im[b] * im[b]).sqrt();
-            cur[band] += mag;
+            cur[band] += (c.re * c.re + c.im * c.im).sqrt();
         }
         let mut sum = 0.0f32;
         for b in 1..=BANDS {
@@ -1606,7 +1615,6 @@ fn spectral_flux(samples: &[f32], fs: u32) -> (Vec<f32>, f64) {
     }
     (flux, hop_ms)
 }
-
 /// Strongest spectral-flux peak within `radius_ms` of `t` (frame time is the
 /// flux index times `flux_hop_ms`). Returns None when the flux curve is empty
 /// or the peak is below `min_peak` of the global maximum.
@@ -2335,27 +2343,28 @@ fn build_pass_params(
 fn onset_anchor(f: &AudioFeatures, p: &RenderParams) -> Option<f64> {
     match p.onset_source {
         OnsetSource::Base => f.voiced_start_ms,
-        // Refined passes prefer the spectral-flux onset peak near the
-        // vowel/energy onset: it snapshots the actual transient instead of
-        // the coarse YIN hop or RMS threshold, and still has the old anchors
-        // as fallbacks for very quiet or noisy takes.
+        // Refined passes keep the YIN vowel-body onset as the primary anchor
+        // (VCV/CVVC timings depend on it). The spectral-flux peak is only a
+        // fallback for takes without a stable YIN/energy onset (whisper or
+        // noisy recordings); C+V English and Arpasing refine their own onsets
+        // with flux explicitly.
         OnsetSource::Vowel => f
-            .flux_vowel_ms
-            .or(f.vowel_start_ms)
+            .vowel_start_ms
             .or(f.voiced_start_ms)
             .or(f.energy_onset_ms)
+            .or(f.flux_vowel_ms)
             .or(f.flux_onset_ms),
     }
 }
 
 /// The scoring anchor is the most reliable vowel onset available:
-/// spectral-flux refined onset, vowel-body onset, raw YIN onset, energy
-/// onset, then the first clear spectral rise (whisper/fricative banks).
+/// vowel-body onset, raw YIN onset, energy onset, then the spectral-flux
+/// fallbacks (quiet/whisper/fricative banks).
 fn scoring_anchor(f: &AudioFeatures) -> Option<f64> {
-    f.flux_vowel_ms
-        .or(f.vowel_start_ms)
+    f.vowel_start_ms
         .or(f.voiced_start_ms)
         .or(f.energy_onset_ms)
+        .or(f.flux_vowel_ms)
         .or(f.flux_onset_ms)
 }
 
@@ -3038,20 +3047,14 @@ fn mora_phoneme_consonant(mora: &Mora, roma_script: Script) -> String {
 }
 
 /// Render a preceding-sound token (`-`, `n` or a vowel) for VCV aliases.
-fn prev_text(prev: &str, script: Script) -> String {
-    match script {
-        Script::Romaji | Script::Kunrei => prev.to_string(),
-        Script::Hiragana => match prev {
-            "-" => "-".to_string(),
-            "n" => "ん".to_string(),
-            v => vowel_text(v, Script::Hiragana),
-        },
-        Script::Katakana => match prev {
-            "-" => "-".to_string(),
-            "n" => "ン".to_string(),
-            v => vowel_text(v, Script::Katakana),
-        },
-    }
+///
+/// Standard UTAU VCV banks always spell the preceding vowel in romaji even
+/// when the mora part is hiragana/katakana (`a あ`, `i か`, `n か`, `- か`):
+/// real banks such as peporoid utsu and SleepezuSG_1 (`a あ` / `a a`) rely on
+/// this, and `あ あ` aliases are never looked up by UTAU/OpenUtau VCV
+/// phonemizers.
+fn prev_text(prev: &str, _script: Script) -> String {
+    prev.to_string()
 }
 
 /// All aliases for one VCV transition in the scripts enabled by a VCV style.
@@ -3450,9 +3453,13 @@ fn segment_units_dp(
         0.2 * dist_weight * ((delta - expected) / expected.max(1.0)).powi(2)
     };
 
-    // Viterbi over boundaries.
-    let mut dp: Vec<Vec<f64>> = vec![vec![f64::INFINITY; cands[0].len()]; nb];
-    let mut back: Vec<Vec<usize>> = vec![vec![0; cands[0].len()]; nb];
+    // Viterbi over boundaries. Each boundary level has its own candidate
+    // count, so every row must be sized from that level (not from row 0).
+    let mut dp: Vec<Vec<f64>> = cands
+        .iter()
+        .map(|c| vec![f64::INFINITY; c.len()])
+        .collect();
+    let mut back: Vec<Vec<usize>> = cands.iter().map(|c| vec![0usize; c.len()]).collect();
     for (k, &fi) in cands[0].iter().enumerate() {
         dp[0][k] = node_cost(0, fi);
     }
@@ -3608,11 +3615,20 @@ fn seq_vcv_timing(
     if is_first {
         return seq_mora_timing(f, seg_start, seg_end, true, has_cons, p);
     }
-    let pre_pad = p
-        .seq_vcv_prepad_max_ms
-        .min((seg_start - prev_start).max(40.0) * 0.25);
-    let offset_ms = (seg_start - pre_pad).max(0.0).min(f.duration_ms);
-    let pre_ms = pre_pad.clamp(p.seq_vcv_pre_min_ms, p.seq_vcv_pre_max_ms);
+    // Classic VCV transition: the alias starts inside the PREVIOUS mora
+    // (so it contains that vowel's tail) and its preutterance lands on the
+    // CURRENT mora's onset. Real VCV banks (SleepezuSG_1, peporoid utsu)
+    // have preutterances of 160-300 ms spanning the whole previous mora;
+    // anchoring at `seg_start - pad` instead produced tiny ~50 ms
+    // preutterances and shifted every VCV offset too late.
+    let onset = local_voiced_onset_ms(f, seg_start, seg_end)
+        .or_else(|| local_flux_onset_ms(f, seg_start, seg_end))
+        .unwrap_or(seg_start)
+        .clamp(prev_start.max(0.0), f.duration_ms);
+    let prev_span = (onset - prev_start).max(1.0);
+    let lead = (prev_span * 0.22).min(p.seq_vcv_prepad_max_ms);
+    let offset_ms = (prev_start + lead).max(0.0).min(onset);
+    let pre_ms = (onset - offset_ms).clamp(p.seq_vcv_pre_min_ms, p.seq_vcv_pre_max_ms);
     let ov_ms = (pre_ms * p.seq_vcv_overlap_ratio)
         .clamp(p.seq_vcv_ov_min_ms, pre_ms);
     let seg_len = (seg_end - offset_ms).max(40.0);
@@ -3623,7 +3639,7 @@ fn seq_vcv_timing(
     };
     let con_ms = (pre_ms + extra).clamp(
         pre_ms + 8.0,
-        (seg_len * 0.8).max(pre_ms + 8.0).min(p.seq_vcv_con_max_ms),
+        (seg_len * 0.9).max(pre_ms + 8.0).min(p.seq_vcv_con_max_ms),
     );
     let cutoff = clamp_cutoff(
         f,
@@ -4910,19 +4926,40 @@ fn generate_as(opts: &Options, kind: OtoType) -> Result<Summary, String> {
     }
     let mut features: Vec<Option<AudioFeatures>> = vec![None; wavs.len()];
     let mut failed = vec![false; wavs.len()];
-    for (i, w) in wavs.iter().enumerate() {
-        if !needed[i] {
-            continue;
+    // Decode and analyze the WAVs in parallel with rayon. Every file is
+    // independent and results are collected in wav order, so the output is
+    // bit-identical to the sequential loop; `MORESAMPLER_THREADS` caps the
+    // worker pool.
+    {
+        use rayon::prelude::*;
+        let indices: Vec<usize> = (0..wavs.len()).filter(|&i| needed[i]).collect();
+        // Respect MORESAMPLER_THREADS on the shared rayon pool (thread count
+        // never changes results; it only caps how many WAVs are analyzed at
+        // once).
+        if let Ok(n) = std::env::var("MORESAMPLER_THREADS") {
+            if let Ok(n) = n.trim().parse::<usize>() {
+                if (1..=32).contains(&n) {
+                    let _ = rayon::ThreadPoolBuilder::new()
+                        .num_threads(n)
+                        .build_global();
+                }
+            }
         }
         // C+V English timing is deterministic and independent of the effort
         // level, so it always uses the classic F0 track rather than letting
         // `--effort` change its analysis.
         let classic_yin = kind == OtoType::CvEnglish || opts.effort.passes() == 1;
-        match analyze_features(&w.path, classic_yin) {
-            Ok(f) => features[i] = Some(f),
-            Err(e) => {
-                failed[i] = true;
-                skipped.push(format!("{}: {}", w.filename, e));
+        let results: Vec<(usize, Result<AudioFeatures, String>)> = indices
+            .par_iter()
+            .map(|&i| (i, analyze_features(&wavs[i].path, classic_yin)))
+            .collect();
+        for (i, res) in results {
+            match res {
+                Ok(f) => features[i] = Some(f),
+                Err(e) => {
+                    failed[i] = true;
+                    skipped.push(format!("{}: {}", wavs[i].filename, e));
+                }
             }
         }
     }
@@ -6131,8 +6168,8 @@ mod tests {
         let text = fs::read_to_string(&s.oto_path).unwrap();
         assert!(text.contains("ka.wav=か,"), "{}", text);
         assert!(text.contains("ka.wav=- か,"), "{}", text);
-        assert!(text.contains("ka.wav=あ か,"), "{}", text);
-        assert!(text.contains("ka.wav=ん か,"), "{}", text);
+        assert!(text.contains("ka.wav=a か,"), "{}", text);
+        assert!(text.contains("ka.wav=n か,"), "{}", text);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -6179,7 +6216,7 @@ mod tests {
         let text = fs::read_to_string(&s.oto_path).unwrap();
         assert_eq!(oto_aliases_for(&text, "_shi.wav"), vec!["- し"]);
         assert_eq!(oto_aliases_for(&text, "-ka.wav"), vec!["- か"]);
-        assert_eq!(oto_aliases_for(&text, "a ka.wav"), vec!["あ か"]);
+        assert_eq!(oto_aliases_for(&text, "a ka.wav"), vec!["a か"]);
 
         // Style 7 emits hiragana + romaji + phoneme forms for a dedicated entry.
         let mut all = Options::new_test(root.clone());
@@ -6189,7 +6226,7 @@ mod tests {
         let text = fs::read_to_string(&s.oto_path).unwrap();
         let mut aliases = oto_aliases_for(&text, "a ka.wav");
         aliases.sort();
-        assert_eq!(aliases, vec!["a k a", "a ka", "あ か"]);
+        assert_eq!(aliases, vec!["a k a", "a ka", "a か"]);
 
         // CVVC mode preserves dedicated VCV files as normalized VCV aliases
         // instead of expanding them into CV aliases. Remove the previous
@@ -6372,7 +6409,7 @@ mod tests {
         opts.format = "hiragana".to_string();
         let s = generate_as(&opts, OtoType::Vcv).unwrap();
         let text = fs::read_to_string(&s.oto_path).unwrap();
-        assert_eq!(oto_aliases_for(&text, "na.wav"), vec!["ん あ"]);
+        assert_eq!(oto_aliases_for(&text, "na.wav"), vec!["n あ"]);
         assert!(!text.contains("na.wav=- な,"), "{}", text);
 
         // In CVVC mode the same alias is the phoneme spelling of な. Remove the
@@ -6420,13 +6457,13 @@ mod tests {
             "ka.wav=か,",
             "ka.wav=- か,",
             "ka.wav=- ka,",
-            "ka.wav=あ か,",
+            "ka.wav=a か,",
             "ka.wav=a ka,",
-            "ka.wav=ん か,",
+            "ka.wav=n か,",
             "ka.wav=n ka,",
             "si.wav=すぃ,",
             "si.wav=a si,",
-            "si.wav=ん すぃ,",
+            "si.wav=n すぃ,",
         ] {
             assert!(text.contains(expected), "missing '{}' in:\n{}", expected, text);
         }
@@ -6598,7 +6635,7 @@ mod tests {
 
         let s = generate_as(&with_naming("hiragana"), OtoType::Vcv).unwrap();
         let text = fs::read_to_string(&s.oto_path).unwrap();
-        for expected in ["ka.wav=- か,", "ka.wav=あ か,", "ka.wav=ん か,", "shi.wav=- し,", "shi.wav=あ し,"] {
+        for expected in ["ka.wav=- か,", "ka.wav=a か,", "ka.wav=n か,", "shi.wav=- し,", "shi.wav=a し,"] {
             assert!(text.contains(expected), "missing '{}' in:\n{}", expected, text);
         }
         assert!(!text.contains("カ"), "{}", text);
@@ -6608,13 +6645,13 @@ mod tests {
         let text = fs::read_to_string(&s.oto_path).unwrap();
         for expected in [
             "ka.wav=- カ,",
-            "ka.wav=ア カ,",
-            "ka.wav=ン カ,",
+            "ka.wav=a カ,",
+            "ka.wav=n カ,",
             "shi.wav=- シ,",
-            "shi.wav=ア シ,",
+            "shi.wav=a シ,",
             "a.wav=- ア,",
-            "a.wav=イ ア,",
-            "a.wav=ン ア,",
+            "a.wav=i ア,",
+            "a.wav=n ア,",
         ] {
             assert!(text.contains(expected), "missing '{}' in:\n{}", expected, text);
         }
@@ -6626,11 +6663,11 @@ mod tests {
         for expected in [
             "ka.wav=- か,",
             "ka.wav=- ka,",
-            "ka.wav=あ か,",
+            "ka.wav=a か,",
             "ka.wav=a ka,",
-            "ka.wav=ん か,",
+            "ka.wav=n か,",
             "ka.wav=n ka,",
-            "shi.wav=あ し,",
+            "shi.wav=a し,",
             "shi.wav=a shi,",
         ] {
             assert!(text.contains(expected), "missing '{}' in:\n{}", expected, text);
@@ -6644,13 +6681,13 @@ mod tests {
             "ka.wav=- か,",
             "ka.wav=- カ,",
             "ka.wav=- ka,",
-            "ka.wav=あ か,",
-            "ka.wav=ア カ,",
+            "ka.wav=a か,",
+            "ka.wav=a カ,",
             "ka.wav=a ka,",
-            "ka.wav=ん か,",
-            "ka.wav=ン カ,",
+            "ka.wav=n か,",
+            "ka.wav=n カ,",
             "ka.wav=n ka,",
-            "shi.wav=ア シ,",
+            "shi.wav=a シ,",
             "shi.wav=a shi,",
             "a.wav=- あ,",
             "a.wav=- ア,",
@@ -6843,11 +6880,11 @@ mod tests {
         let text = fs::read_to_string(&s.oto_path).unwrap();
         for expected in [
             "ti.wav=- ti,",
-            "ti.wav=あ てぃ,",
+            "ti.wav=a てぃ,",
             "ti.wav=a ti,",
-            "di.wav=ん でぃ,",
+            "di.wav=n でぃ,",
             "すぁ.wav=- swa,",
-            "すぁ.wav=あ すぁ,",
+            "すぁ.wav=a すぁ,",
         ] {
             assert!(text.contains(expected), "missing '{}' in:\n{}", expected, text);
         }
@@ -7829,12 +7866,29 @@ mod tests {
             "flux onset {} ms, expected near 150 ms",
             fo
         );
-        // Refined passes prefer the flux anchor over the coarse YIN hop.
+        // Refined passes keep the YIN vowel-body onset as the primary anchor
+        // (VCV/CVVC timing stability); the flux peak is a fallback for takes
+        // without a YIN/energy onset.
         let refined = RenderParams::audio_refined(false);
         let base = RenderParams::base();
         assert_eq!(onset_anchor(&classic, &base), classic.voiced_start_ms);
         let chosen = onset_anchor(&classic, &refined).unwrap();
-        assert!((chosen - fv).abs() < 1e-9);
+        let primary = classic
+            .vowel_start_ms
+            .or(classic.voiced_start_ms)
+            .or(classic.energy_onset_ms)
+            .unwrap();
+        assert!((chosen - primary).abs() < 1e-9);
+        // The scoring anchor follows the same order.
+        assert!((scoring_anchor(&classic).unwrap() - primary).abs() < 1e-9);
+        // With every YIN/energy onset suppressed, the flux peak takes over.
+        let mut only_flux = classic.clone();
+        only_flux.voiced_start_ms = None;
+        only_flux.vowel_start_ms = None;
+        only_flux.energy_onset_ms = None;
+        assert!((onset_anchor(&only_flux, &refined).unwrap() - fv).abs() < 1e-9);
+        // C+V/Arpasing helpers can still snap directly to the flux peak.
+        assert!((flux_peak_near(&classic, primary, 35.0, 0.25).unwrap() - fv).abs() < 1e-9);
         // Spectral flux is silent-safe.
         let silent = vec![0.0f32; fs_rate / 4];
         let (flux, _) = spectral_flux(&silent, fs_rate as u32);

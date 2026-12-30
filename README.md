@@ -2,8 +2,10 @@
 
 **moresampler-rs** is a native 64-bit UTAU / OpenUtau resampler, wavtool and
 automatic `oto.ini` generator written in Rust. It is a standalone,
-dependency-free executable (`moresampler-rs.exe`) supporting the full standard
-Moresampler flag set plus OpenUtau expression flags.
+self-contained executable (`moresampler-rs.exe`) supporting the full standard
+Moresampler flag set plus OpenUtau expression flags. Its small set of
+MIT/Apache-2.0 dependencies (`rustfft`, `realfft`, `encoding_rs`, `rayon`,
+`lexopt`) is compiled in, so no extra file is needed at runtime.
 
 The **moresampler-rs v1** release distributes only the Rust executable
 (`moresampler-rs.exe`) and its source code. The legacy C build and other helper
@@ -22,8 +24,8 @@ guaranteed to match Moresampler 0.8.4 exactly.
 
 ## Features
 
-- Native 64-bit Rust resampler (`rust-resampler/`), no external crate
-  dependencies, built with LTO. Each sample's YIN F0 analysis is cached in a
+- Native 64-bit Rust resampler (`rust-resampler/`), built with LTO. Each
+  sample's YIN F0 analysis is cached in a
   compact `.rsr` sidecar next to the WAV (validated by size/mtime/settings,
   atomic writes, skipped with `_f`), making repeat renders several times
   faster with byte-identical output.
@@ -87,7 +89,8 @@ guaranteed to match Moresampler 0.8.4 exactly.
   are never mistaken for English ones.
 - Otogen output encoding: `--encoding utf-8|shift_jis|auto` (aliases `utf8`,
   `sjis`, `cp932`, `1/2/3`) chooses the on-disk encoding of the generated
-  `oto.ini`. Shift_JIS uses a built-in CP932 codec (no Windows locale needed);
+  `oto.ini`. Shift_JIS uses an `encoding_rs` CP932 codec with a local U+3094
+extension (no Windows locale needed);
   an explicit Shift_JIS run fails cleanly instead of corrupting the file when
   a character cannot be encoded. `auto` keeps the encoding of an existing
   `oto.ini` (so updates preserve the original format), then follows
@@ -299,7 +302,7 @@ moresampler-rs.exe --selftest
 | `rust-resampler/src/otogen_english.rs` | C+V English (ARPAbet) stem parser, phonemizer alias plans and strong/weak bank detection score |
 | `rust-resampler/src/otogen_arpasing.rs` | Arpasing (word-based ARPAbet English) token vocabulary, `_`-joined stream parser and bank detection score |
 | `rust-resampler/src/otogen_mora.rs` | 260-entry Japanese mora table (incl. extended glide rows): kana/romaji conversion, CVVC/VCV token parsing, and `-`/`_`/`/` + pure-kana mora-sequence parsing |
-| `rust-resampler/src/cp932.rs` | Built-in Shift_JIS / Windows-31J (CP932) codec for `oto.ini` encode/decode |
+| `rust-resampler/src/cp932.rs` | Shift_JIS / Windows-31J (CP932) codec for `oto.ini` encode/decode (`encoding_rs`, strict semantics, U+3094 extension) |
 | `rust-resampler/tests/probes/` | End-to-end probes (`classic_identity.py`, wavtool, C+V English, Arpasing, otogen, `.rsr` cache) and `run_probes.py` |
 | `rust-resampler/README.md` | Full English documentation |
 | `rust-resampler/moreconfig.txt` | Sample configuration file (all lines commented = defaults) |
@@ -344,9 +347,16 @@ release.
 
 ## License
 
-MIT License (see [`LICENSE`](LICENSE)). The crate has no third-party
-dependencies; any optional dependency added in the future must use a
-MIT-compatible license so the project can remain MIT-licensed.
+MIT License (see [`LICENSE`](LICENSE)). Third-party dependencies must use an
+MIT-compatible license so the project can remain MIT-licensed:
+
+| Crate | License | Used for |
+| --- | --- | --- |
+| `rustfft` | MIT OR Apache-2.0 | FFT engine for STFT effects and tests |
+| `realfft` | MIT | Real-input FFT for the spectral-flux onset curve |
+| `encoding_rs` | (Apache-2.0 OR MIT) AND BSD-3-Clause | Shift_JIS/CP932 and text decoding |
+| `rayon` | MIT OR Apache-2.0 | Parallel per-WAV analysis in otogen |
+| `lexopt` | MIT | Otogen option parsing |
 
 ## Acknowledgements
 

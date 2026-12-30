@@ -1,12 +1,17 @@
 [package]
 name = "moresampler-rs"
-version = "1.6.0"
+version = "1.7.5"
 edition = "2021"
 description = "Native 64-bit UTAU/OpenUtau resampler written in Rust"
 license = "MIT"
 repository = "https://github.com/Iepre/OpenMoresampler-RS"
 
 [dependencies]
+rustfft = "6.4"
+realfft = "3.5"
+encoding_rs = "0.8"
+rayon = "1.12"
+lexopt = "0.3"
 
 [profile.release]
 opt-level = 3

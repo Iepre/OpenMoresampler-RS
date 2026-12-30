@@ -1,8 +1,9 @@
 # moresampler-rs (native 64-bit Rust resampler, wavtool, otogen)
 
 `moresampler-rs.exe` is a native 64-bit UTAU / OpenUtau resampler and wavtool
-written in Rust, with a native automatic `oto.ini` generator. It has no crate
-dependencies and no compiler is required at runtime. The **moresampler-rs v1**
+written in Rust, with a native automatic `oto.ini` generator. It uses a small
+set of MIT/Apache-2.0 crates (`rustfft`, `realfft`, `encoding_rs`, `rayon`,
+`lexopt`) compiled in, and no compiler is required at runtime. The **moresampler-rs v1**
 release distributes only this Rust executable (`moresampler-rs.exe`); the C
 build and other helper binaries are not part of the release.
 
@@ -241,13 +242,14 @@ call it from the command line:
     every occurrence).
   - **VCV**: CV aliases plus VCV transition aliases for every preceding sound:
     `-`, `a`, `i`, `u`, `e`, `o`, and the moraic nasal `n` (`- ka`, `a ka`,
-    ..., `n ka`; hiragana: `- か`, `あ か`, ..., `ん か`). Dedicated VCV
+    ..., `n ka`; hiragana: `- か`, `a か`, ..., `n か`; the
+    preceding sound is always romaji). Dedicated VCV
     recordings with leading separators or space-separated aliases (`_ka`,
     `-ka`, `a ka`, `a k a`, `- か`, `n ka`, ...) become one normalized alias
     in the selected style (for example `_ka.wav` → `- ka` or `- か`; style 7
-    gives `あ か`, `a ka`, `a k a`) instead of being expanded into every
+    gives `a か`, `a ka`, `a k a`) instead of being expanded into every
     preceding sound. A multi-mora sequence (`ka-ki-ku-ke`, `a_a_i_a_u`,
-    `ka/ki/ku`, ...) emits sequential VCV entries (`- か`, `あ き`, `い く`,
+    `ka/ki/ku`, ...) emits sequential VCV entries (`- か`, `a き`, `i く`,
     `う け`) plus a trailing release (`e -` style boundary) for the last mora.
   - **CVVC**: CVVC-style alias set: combined aliases (`ka` / `か`), phoneme
     boundaries (`k a`), initial consonant aliases (`- k`), standalone vowel
@@ -555,8 +557,8 @@ or with `--encoding utf-8|shift_jis|auto` (aliases: `utf8`, `sjis`, `cp932`,
 
 - **UTF-8** is written without a BOM.
 - **Shift_JIS** uses the full Windows-31J (CP932) table, including half-width
-  katakana and the NEC/IBM extensions, via a built-in zero-dependency codec
-  (`src/cp932.rs`) — no Windows locale is required. An explicit Shift_JIS
+  katakana and the NEC/IBM extensions, via a `src/cp932.rs` wrapper around
+  `encoding_rs` plus the U+3094 (hiragana vu) IBM-extension mapping — no Windows locale is required. An explicit Shift_JIS
   choice fails with a clear error message (naming the offending character)
   and writes nothing when a line contains characters CP932 cannot represent.
 - **Auto** follows, in order: the encoding of an existing `oto.ini` (BOM /
@@ -644,7 +646,10 @@ comments:
    cleanup (synthesis and multi-pass otogen) uses a 9-frame octave-correction
    median window and bridges up to 6-frame unvoiced dropouts when the pitch
    ratio across the gap stays below 1.15 (classic analysis keeps the 5-frame
-   window and 1-2 frame bridging).
+   window and 1-2 frame bridging). Otogen decodes and analyzes WAV files in
+   parallel with `rayon`; results are collected in wav order, so output is
+   bit-identical to sequential analysis and `MORESAMPLER_THREADS` only caps
+   the worker pool.
    **`.rsr` cache**: on a cache hit (`<input>.rsr`, `RSR1` header) the YIN
    pass is skipped; the header validates magic, version, sample rate, hop,
    F0 min/max, source file length and mtime, frame count and exact payload
@@ -691,7 +696,7 @@ comments:
 ```powershell
 # Rust (requires Rust MSVC; tested with Rust 1.100.1)
 cd rust-resampler
-cargo test            # 86 unit tests (parser, FFT, flags, OLA, .rsr cache, wavtool, otogen, effort/learner, CP932 codec, kana sequences, mora/naming tables, extended rows, breath aliases, C+V English stems/alias plans/detection, Arpasing streams/detection/render/numbering, spectral-flux onset, ...)
+cargo test            # 88 unit tests (parser, FFT, flags, OLA, .rsr cache, wavtool, otogen, effort/learner, CP932 codec, kana sequences, mora/naming tables, extended rows, breath aliases, C+V English stems/alias plans/detection, Arpasing streams/detection/render/numbering, spectral-flux onset, ...)
 cargo build --release # target\release\moresampler-rs.exe
 .\target\release\moresampler-rs.exe --selftest
 # End-to-end probes (Python 3 + the release exe; or --exe PATH)
@@ -724,10 +729,10 @@ included, and there is no C source or CMake build here.
 | `src/otogen_arpasing.rs` | Arpasing (word-based ARPAbet English): ARPAbet token vocabulary, `_`-joined phoneme stream parser (vocal-fry and C+V disambiguation), bank detection score |
 | `src/otogen_learn.rs` | Read-only OpenUtau `Singers` corpus learner: recursive `oto.ini` reader (UTF-8/UTF-16/CP932), alias classification, per-bank medians, dedupe, aggregate timing priors |
 | `src/otogen_mora.rs` | 260-entry Japanese mora table and helpers: hiragana/katakana/romaji/Kunrei conversion, extended glide rows, VCV/CVVC token parsing, separator and pure-kana mora sequence splitting |
-| `src/cp932.rs` | Zero-dependency Shift_JIS / Windows-31J (CP932) codec: strict encode/decode with a full generated lookup table (half-width katakana, NEC/IBM extensions) |
+| `src/cp932.rs` | Shift_JIS / Windows-31J (CP932) codec: strict encode/decode via `encoding_rs` plus the U+3094 (ゔ, 0x82F5) extension |
 | `src/audio.rs` | WAV/AIFF reading and writing, cubic interpolation, sinc resampling |
 | `src/dsp.rs` | YIN F0 analysis (classic + improved cleanup) with periodicity clarity, parallel frame loop (`MORESAMPLER_THREADS`, bit-identical at any thread count), `.rsr` cache reader/writer (atomic save), time mapping, TD-PSOLA with per-segment polarity lock and sub-sample pitch marks, formant/gender warp, confidence-gated gain/normalisation |
-| `src/effects.rs` | FFT/STFT, biquads, flag effects (`Mt`, `Mo`, `Mr`, `ME`, `Mm`, `Mb`, `MC`, `Md`, `b`, `A`, `Ms`, `MG`, `MD`, `B`, `H`), OLA growl/distortion |
+| `src/effects.rs` | FFT/STFT on `rustfft` plans, biquads, flag effects (`Mt`, `Mo`, `Mr`, `ME`, `Mm`, `Mb`, `MC`, `Md`, `b`, `A`, `Ms`, `MG`, `MD`, `B`, `H`), OLA growl/distortion |
 | `tests/probes/` | End-to-end probes (`classic_identity.py`, `wavtool_e2e.py`, `cv_english_e2e.py`, `arpasing_e2e.py`, `otogen_e2e.py`, `rsr_cache_probe.py`) and `run_probes.py` |
 
 ## Comparison results

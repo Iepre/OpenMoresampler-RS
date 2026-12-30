@@ -68,60 +68,53 @@ impl Rng {
 // Small DSP building blocks
 // ---------------------------------------------------------------------------
 
-/// In-place radix-2 complex FFT.
+/// Cached complex FFT plan (`rustfft`). Plans are `Arc`-backed and reusable;
+/// keying the cache by `(len, inverse)` avoids rebuilding setup on every frame.
+fn fft_plan(len: usize, inverse: bool) -> std::sync::Arc<dyn rustfft::Fft<f32>> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    type Cache = Mutex<HashMap<(usize, bool), Arc<dyn rustfft::Fft<f32>>>>;
+    static PLANS: OnceLock<Cache> = OnceLock::new();
+    let cache = PLANS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(p) = cache.lock().ok().and_then(|m| m.get(&(len, inverse)).cloned()) {
+        return p;
+    }
+    let mut planner = rustfft::FftPlanner::<f32>::new();
+    let plan = if inverse {
+        planner.plan_fft_inverse(len)
+    } else {
+        planner.plan_fft_forward(len)
+    };
+    if let Ok(mut m) = cache.lock() {
+        m.insert((len, inverse), plan.clone());
+    }
+    plan
+}
+
+/// In-place complex FFT (forward when `invert` is false, inverse scaled by
+/// `1/n` when true). `re` and `im` must have equal power-of-two length; the
+/// `rustfft` engine replaces the hand-written radix-2 kernel.
 fn fft(re: &mut [f32], im: &mut [f32], invert: bool) {
+    use rustfft::num_complex::Complex32;
     let n = re.len();
-    if n <= 1 {
+    if n <= 1 || im.len() != n || !n.is_power_of_two() {
         return;
     }
-    let mut j = 0usize;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while j & bit != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j ^= bit;
-        if i < j {
-            re.swap(i, j);
-            im.swap(i, j);
-        }
-    }
-    let mut len = 2usize;
-    while len <= n {
-        let ang = TAU / len as f32 * if invert { 1.0 } else { -1.0 };
-        let (wr, wi) = (ang.cos(), ang.sin());
-        let half = len / 2;
-        let mut i = 0usize;
-        while i < n {
-            let mut cr = 1.0f32;
-            let mut ci = 0.0f32;
-            for k in 0..half {
-                let (ur, ui) = (re[i + k], im[i + k]);
-                let (br, bi) = (re[i + k + half], im[i + k + half]);
-                let vr = br * cr - bi * ci;
-                let vi = br * ci + bi * cr;
-                re[i + k] = ur + vr;
-                im[i + k] = ui + vi;
-                re[i + k + half] = ur - vr;
-                im[i + k + half] = ui - vi;
-                let ncr = cr * wr - ci * wi;
-                ci = cr * wi + ci * wr;
-                cr = ncr;
-            }
-            i += len;
-        }
-        len <<= 1;
-    }
+    let mut buf: Vec<Complex32> = (0..n).map(|i| Complex32::new(re[i], im[i])).collect();
+    fft_plan(n, invert).process(&mut buf);
     if invert {
         let inv = 1.0 / n as f32;
         for i in 0..n {
-            re[i] *= inv;
-            im[i] *= inv;
+            re[i] = buf[i].re * inv;
+            im[i] = buf[i].im * inv;
+        }
+    } else {
+        for i in 0..n {
+            re[i] = buf[i].re;
+            im[i] = buf[i].im;
         }
     }
 }
-
 /// Zero-phase STFT magnitude filter. `gain(freq_hz, rel_mag, frame_index,
 /// time_s)` returns a linear magnitude factor; `rel_mag` is the bin magnitude
 /// relative to the frame reference magnitude (1.0 = average bin). Phase is
