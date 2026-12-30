@@ -3048,11 +3048,10 @@ fn mora_phoneme_consonant(mora: &Mora, roma_script: Script) -> String {
 
 /// Render a preceding-sound token (`-`, `n` or a vowel) for VCV aliases.
 ///
-/// Standard UTAU VCV banks always spell the preceding vowel in romaji even
-/// when the mora part is hiragana/katakana (`a あ`, `i か`, `n か`, `- か`):
-/// real banks such as peporoid utsu and SleepezuSG_1 (`a あ` / `a a`) rely on
-/// this, and `あ あ` aliases are never looked up by UTAU/OpenUtau VCV
-/// phonemizers.
+/// Standard UTAU VCV banks spell the preceding vowel in romaji even when the
+/// mora part is hiragana/katakana (`a あ`, `i か`, `n か`, `- か`). Kana
+/// prefixes such as `あ あ` are not looked up by UTAU/OpenUtau VCV
+/// phonemizers, so the prefix is always romaji (`-`, `a e i o u`, `n`).
 fn prev_text(prev: &str, _script: Script) -> String {
     prev.to_string()
 }
@@ -3617,10 +3616,10 @@ fn seq_vcv_timing(
     }
     // Classic VCV transition: the alias starts inside the PREVIOUS mora
     // (so it contains that vowel's tail) and its preutterance lands on the
-    // CURRENT mora's onset. Real VCV banks (SleepezuSG_1, peporoid utsu)
-    // have preutterances of 160-300 ms spanning the whole previous mora;
-    // anchoring at `seg_start - pad` instead produced tiny ~50 ms
-    // preutterances and shifted every VCV offset too late.
+    // CURRENT mora's onset (typical VCV preutterances are 160-300 ms,
+    // spanning the whole previous mora). Anchoring at `seg_start - pad`
+    // instead produced tiny ~50 ms preutterances and shifted every VCV
+    // offset too late.
     let onset = local_voiced_onset_ms(f, seg_start, seg_end)
         .or_else(|| local_flux_onset_ms(f, seg_start, seg_end))
         .unwrap_or(seg_start)

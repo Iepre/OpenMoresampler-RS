@@ -358,6 +358,10 @@ MIT-compatible license so the project can remain MIT-licensed:
 | `rayon` | MIT OR Apache-2.0 | Parallel per-WAV analysis in otogen |
 | `lexopt` | MIT | Otogen option parsing |
 
+Full license texts, copyright notices and the transitive dependency list
+(all MIT / Apache-2.0 / BSD-3-Clause compatible) are collected in
+[`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md).
+
 ## Acknowledgements
 
 - Moresampler and its author [Kanru Hua](https://github.com/Sleepwalking)

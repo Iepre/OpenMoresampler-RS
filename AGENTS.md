@@ -59,7 +59,8 @@ All commands run inside `rust-resampler/`:
   `rustfft` (MIT/Apache-2.0), `realfft` (MIT), `encoding_rs`
   (Apache-2.0/MIT/BSD-3-Clause), `rayon` (MIT/Apache-2.0) and `lexopt` (MIT).
   Any new crate must be MIT-compatible, attributed in the README dependency
-  table, and must not make the project license more restrictive.
+  table, have its license text added to `THIRD_PARTY_LICENSES.md`, and
+  must not make the project license more restrictive.
 - **CP932 compatibility**: the `encoding_rs` WHATWG table is authoritative,
   with a local U+3094 (ゔ, 0x82F5) mapping because the WHATWG index omits it
   while OpenUtau banks use it. Keep strict encode/decode semantics (first

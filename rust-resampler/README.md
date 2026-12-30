@@ -711,7 +711,9 @@ interactive prompt 5, effort determinism and C+V/Japanese separation), otogen
 E2E, and the `.rsr` cache probe.
 
 This repository and release contain only the Rust resampler and its
-documentation. The optional companion C core (`moresampler-c.exe`) is not
+documentation. Third-party crates are MIT / Apache-2.0 / BSD-3-Clause
+compatible; their notices and full license texts are in
+[`../THIRD_PARTY_LICENSES.md`](../THIRD_PARTY_LICENSES.md). The optional companion C core (`moresampler-c.exe`) is not
 included, and there is no C source or CMake build here.
 
 ## Rust source layout

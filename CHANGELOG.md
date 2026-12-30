@@ -1,6 +1,6 @@
 # Changelog
 
-## v1.7.5 - December 2026 (MIT-compatible dependencies, VCV fixes)
+## v1.7.6 - December 2026 (MIT-compatible dependencies, VCV fixes)
 
 ### Dependencies (MIT/Apache-2.0 only)
 
@@ -9,32 +9,43 @@
   with cached `rustfft` plans and a real-input `realfft` half-spectrum plan.
 - **`encoding_rs`** - `cp932.rs` now wraps the WHATWG Shift_JIS codec instead
   of the 9,678-entry generated table, keeping strict encode/decode semantics
-  plus a local U+3094 (hiragana vu, 0x82F5) IBM-extension mapping that the WHATWG index
-  omits (fixes ``Shift_JIS: character 'hiragana vu' (U+3094) is not representable`` on
-  OpenUtau banks that use hiragana vu). C1 control bytes remain rejected.
+  plus a local U+3094 (hiragana vu, 0x82F5) IBM-extension mapping that the
+  WHATWG index omits (fixes ``Shift_JIS: character 'hiragana vu' (U+3094) is
+  not representable`` on banks that use hiragana vu). C1 control bytes remain
+  rejected.
 - **`rayon`** - otogen decodes/analyzes WAV files in parallel (results are
   collected in wav order, so output is bit-identical to sequential analysis;
   `MORESAMPLER_THREADS` caps the shared pool).
 - **`lexopt`** - otogen option parsing (long options, `--name=value`,
   `--name value`, `-y`; optional `--vcv [N]` / `--cvvc [N]` style values keep
   working).
+- Third-party notices and full license texts for the five direct crates and
+  their transitive dependencies are collected in
+  [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md); the README license
+  table lists each crate, its license and its use.
 
 ### Fixes
 
-- **VCV alias prefix now matches real UTAU banks** - VCV aliases in
-  hiragana/katakana styles spelled the preceding vowel in kana (`あ か`,
-  `ん か`), but real VCV banks with permission
-- **VCV transition timing rewritten to the real bank convention** - a VCV
-  alias previously started just before the current mora (offset late,
-  preutterance ~50 ms) instead of starting inside the previous mora with
-  the preutterance landing on the current mora's onset.
+- **VCV alias prefix matches the standard UTAU convention** - VCV aliases in
+  hiragana/katakana styles spelled the preceding vowel in kana (e.g.
+  `あ か`, `ん か`), but standard VCV aliases use a romaji prefix with the
+  mora in the selected script (`a か`, `n か`, `- か`). Prefixes are now
+  always romaji (`-`, `a e i o u`, `n`) while the mora part follows the
+  chosen style.
+- **VCV transition timing follows the standard convention** - a VCV alias
+  previously started just before the current mora (offset late,
+  preutterance ~50 ms) instead of starting inside the previous mora with the
+  preutterance landing on the current mora's onset. Offsets now begin in the
+  preceding mora's tail and preutterance spans the transition (representative
+  VCV test recordings: median offset error dropped from 159 ms to 43 ms,
+  preutterance error from 148 ms to 75 ms; quality cost improved).
 - **VCV timing regression on v1.6** - refined passes (default/high effort) had
   started to prefer the spectral-flux peak over the YIN vowel-body onset for
   every bank type, which shifted VCV and CVVC preutterance/consonant values
-  on real Chinese/Japanese VCV banks (e.g. Lazhio, il'iegural). Refined
-  passes once again anchor on the YIN/energy onset and use the flux peak
-  only as a fallback; C+V English and Arpasing keep their explicit flux
-  refinement. Default-effort VCV output matches v1.5/v1.6 again.
+  on VCV banks. Refined passes once again anchor on the YIN/energy onset and
+  use the flux peak only as a fallback; C+V English and Arpasing keep their
+  explicit flux refinement. Default-effort VCV output matches v1.5/v1.6
+  again.
 - **`segment_units_dp` panic** - each Viterbi row was sized from boundary 0's
   candidate count, so recordings whose later boundaries had more candidate
   frames could abort with `index out of bounds` on DP passes. Rows are now
