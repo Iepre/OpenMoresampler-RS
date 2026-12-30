@@ -23,17 +23,11 @@
 
 - **VCV alias prefix now matches real UTAU banks** - VCV aliases in
   hiragana/katakana styles spelled the preceding vowel in kana (`あ か`,
-  `ん か`), but real VCV banks (SleepezuSG_1/VCV, peporoid utsu) use the
-  standard romaji prefix with the mora in the selected script (`a か`,
-  `n か`, `a あ`). Prefixes are now always romaji (`-`, `a e i o u`, `n`)
-  while the mora part follows the chosen style.
+  `ん か`), but real VCV banks with permission
 - **VCV transition timing rewritten to the real bank convention** - a VCV
   alias previously started just before the current mora (offset late,
   preutterance ~50 ms) instead of starting inside the previous mora with
-  the preutterance landing on the current mora's onset. Offsets now begin
-  in the preceding mora's tail and preutterance spans the transition
-  (median offset error on SleepezuSG_1/VCV dropped from 159 ms to 43 ms;
-  preutterance error 148 ms to 75 ms; quality cost improved).
+  the preutterance landing on the current mora's onset.
 - **VCV timing regression on v1.6** - refined passes (default/high effort) had
   started to prefer the spectral-flux peak over the YIN vowel-body onset for
   every bank type, which shifted VCV and CVVC preutterance/consonant values
