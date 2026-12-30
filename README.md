@@ -102,6 +102,11 @@ guaranteed to match Moresampler 0.8.4 exactly.
   envelopes (`p1 p2 p3 v1 v2 v3 v4 overlap p4 p5 v5`, including `LAST_NOTE` in
   any final slot), overlap mixing, `@tempo+corr` lengths, `R.wav` rests,
   sample-rate conversion and mono output at the configured bit depth.
+  Concurrent calls for the same phrase output are serialized through a
+  `<output>.omrlock` lock file (stale locks are recovered after 5 s), chain
+  index updates are written atomically via `<output>.omswt.tmp`, and note
+  segments are decoded/resampled in parallel before being mixed in note
+  order (bit-identical to sequential rendering).
 - Mode dispatcher compatible with the original `detect_mode`: resampler,
   wavtool, otogen, and diagnostic modes run natively in Rust; only LLSM/LMIX
   data-pack synthesis is delegated to an optional companion C core executable
@@ -181,7 +186,15 @@ moresampler-rs.exe "D:\voicebank" --type cvvc --effort custom=5 --yes
 moresampler-rs.exe "D:\voicebank" --type vcv --encoding shift_jis --yes
 moresampler-rs.exe "D:\voicebank" --type vcv --encoding auto --yes
 moresampler-rs.exe "D:\voicebank" --type c+v --yes
+moresampler-rs.exe "D:\voicebank" --type cvvc --dry-run --report -
+moresampler-rs.exe "D:\voicebank" --type cvvc --yes --report report.json
 ```
+
+`--dry-run` performs the full render and validation but writes neither
+`oto.ini` nor `oto.ini.bak`. `--report PATH` writes a JSON summary of the run
+(configuration, effort/pass information, quality scores and every generated
+entry with its timing); `--report -` prints that JSON to stdout. Combining
+`--dry-run` with `--report -` gives a write-free preview.
 
 Otogen supports four effort levels: `low` (classic single base pass, no
 learning, same timing as previous output with the corrected `tso` → `つぉ`

@@ -224,6 +224,66 @@ rc, out, err = run([d4, "--type", "auto", "--format", "romaji", "--encoding", "u
 check(rc == 0 and "backup:" in out, "rewrite creates backup")
 check(open(os.path.join(d4, "oto.ini.bak"), "rb").read() == first, "oto.ini.bak holds previous content")
 
+# ---------------------------------------------------------------------------
+# 8. --dry-run / --report (write-free preview + JSON run summary)
+# ---------------------------------------------------------------------------
+import json as _json
+
+d5 = os.path.join(ROOT, "dryrun")
+if os.path.isdir(d5):
+    shutil.rmtree(d5)
+os.makedirs(d5)
+write_wav(os.path.join(d5, "ka.wav"), tone(0.25))
+write_wav(os.path.join(d5, "shi.wav"), tone(0.25, 260.0))
+with open(os.path.join(d5, "oto.ini"), "wb") as f:
+    f.write(b"old.wav=old,0,1,2,3,4\r\n")
+rep = os.path.join(d5, "report.json")
+rc, out, err = run([d5, "--type", "cv", "--format", "romaji", "--encoding", "utf-8",
+                    "--effort", "low", "--yes", "--dry-run", "--report", rep])
+print("---- --dry-run --report ----")
+print(out[-700:], err)
+check(rc == 0, "--dry-run rc=0", err)
+check("dry run" in out.lower(), "--dry-run announces preview", out)
+check(open(os.path.join(d5, "oto.ini"), "rb").read() == b"old.wav=old,0,1,2,3,4\r\n",
+      "--dry-run leaves oto.ini untouched")
+check(not os.path.exists(os.path.join(d5, "oto.ini.bak")), "--dry-run creates no backup")
+check(os.path.exists(rep), "--report writes JSON file")
+if os.path.exists(rep):
+    data = _json.load(open(rep, encoding="utf-8"))
+    check(data.get("tool") == "moresampler-rs otogen" and data.get("dry_run") is True,
+          "--report JSON header + dry_run flag", str(data)[:200])
+    check(data.get("entries") == 2 and data.get("type") == "CV",
+          "--report JSON entry count + type", str(data.get("entries")))
+    rows = data.get("entry_list", [])
+    check(len(rows) == 2 and {r["alias"] for r in rows} == {"ka", "shi"},
+          "--report JSON alias list", str(rows)[:200])
+    check(all(r["file"] in ("ka.wav", "shi.wav") and r["preutterance"] >= 1 for r in rows),
+          "--report JSON per-entry file + timing", str(rows)[:200])
+
+rc, out, err = run([d5, "--type", "cv", "--format", "romaji", "--encoding", "utf-8",
+                    "--effort", "low", "--yes", "--dry-run", "--report", "-"])
+check(rc == 0, "--report - rc=0", err)
+marker = out.find("{")
+stdout_json = None
+if marker >= 0:
+    try:
+        stdout_json, _ = _json.JSONDecoder().raw_decode(out, marker)
+    except Exception:
+        stdout_json = None
+check(stdout_json is not None and stdout_json.get("dry_run") is True,
+      "--report - prints parseable JSON to stdout", out[-200:])
+check(not os.path.exists(os.path.join(d5, "oto.ini.bak")),
+      "--report - with --dry-run still writes nothing")
+
+rc, out, err = run([d5, "--type", "cv", "--format", "romaji", "--encoding", "utf-8",
+                    "--effort", "low", "--yes", "--report", rep])
+check(rc == 0, "normal run with --report rc=0", err)
+data2 = _json.load(open(rep, encoding="utf-8"))
+check(data2.get("dry_run") is False and data2.get("backup") is not None,
+      "--report normal run records dry_run=false + backup", str(data2)[:200])
+check(open(os.path.join(d5, "oto.ini.bak"), "rb").read() == b"old.wav=old,0,1,2,3,4\r\n",
+      "normal run backs up old oto.ini")
+
 print()
 if failures:
     print("FAILURES:", len(failures))

@@ -161,6 +161,14 @@ Options:
                             MORESAMPLER_OTOGEN_CORPUS environment variable)
   --no-corpus               disable corpus learning (default/high still run
                             their audio-only refinement passes)
+  --dry-run                 render and validate everything (prompts, effort,
+                            encoding checks) but do not write oto.ini and
+                            do not touch oto.ini.bak
+  --report PATH             write a JSON summary of the run to PATH,
+                            including every generated entry with its timing
+                            (alias, file, offset, consonant, cutoff,
+                            preutterance, overlap); '-' prints to stdout.
+                            Combine with --dry-run for a write-free preview
   --help, -h                show this help
 
 index.csv format:
@@ -433,6 +441,13 @@ pub struct Options {
     /// Explicit read-only corpus root; `None` discovers the OpenUtau Singers
     /// folder (or `MORESAMPLER_OTOGEN_CORPUS`). Used by tests and `--corpus`.
     pub corpus_dir: Option<PathBuf>,
+    /// `--dry-run`: render and validate as usual but never write `oto.ini`
+    /// (and never touch `oto.ini.bak`).
+    pub dry_run: bool,
+    /// `--report PATH`: write a JSON summary of the generated entries to
+    /// `PATH` (`-` prints to stdout). Works with and without `--dry-run`;
+    /// `--dry-run --report -` gives a pure preview without any writes.
+    pub report: Option<PathBuf>,
 }
 
 impl Options {
@@ -457,6 +472,8 @@ impl Options {
             explicit_encoding: false,
             use_corpus: true,
             corpus_dir: None,
+            dry_run: false,
+            report: None,
         }
     }
 
@@ -496,7 +513,7 @@ pub enum Parsed {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct Timing {
+pub(crate) struct Timing {
     offset: u32,
     consonant: u32,
     cutoff: u32,
@@ -535,6 +552,10 @@ pub struct Summary {
     #[allow(dead_code)]
     pub corpus_used: bool,
     pub learning: String,
+    /// True when `--dry-run` suppressed the `oto.ini` write.
+    pub dry_run: bool,
+    /// Generated entries (alias, file, timing) for `--report`.
+    pub entry_rows: Vec<(String, String, Timing)>,
 }
 
 #[derive(Clone, Debug)]
@@ -869,6 +890,13 @@ pub fn parse_options(args: &[OsString]) -> Result<Parsed, String> {
             }
             "--no-corpus" => {
                 opts.use_corpus = false;
+            }
+            "--dry-run" => {
+                opts.dry_run = true;
+            }
+            "--report" => {
+                let v = take_value(inline, args, &mut i, "--report")?;
+                opts.report = Some(PathBuf::from(v));
             }
             _ => return Err(format!("unknown otogen option '{}'", key)),
         }
@@ -4498,19 +4526,34 @@ fn generate_as(opts: &Options, kind: OtoType) -> Result<Summary, String> {
     };
     // Back up the original file only after the new content is guaranteed to
     // be encodable, so a failed explicit Shift_JIS run leaves every file
-    // untouched (including any previous `oto.ini.bak`).
-    let backup = if oto_path.exists() {
+    // untouched (including any previous `oto.ini.bak`). `--dry-run` stops
+    // here: nothing is written and no backup is taken.
+    let (backup, written) = if opts.dry_run {
+        (None, false)
+    } else if oto_path.exists() {
         let bak = root.join("oto.ini.bak");
         fs::copy(&oto_path, &bak)
             .map_err(|e| format!("cannot back up oto.ini to {}: {}", bak.display(), e))?;
-        Some(bak)
+        fs::write(&oto_path, &encoded)
+            .map_err(|e| format!("cannot write {}: {}", oto_path.display(), e))?;
+        (Some(bak), true)
     } else {
-        None
+        fs::write(&oto_path, &encoded)
+            .map_err(|e| format!("cannot write {}: {}", oto_path.display(), e))?;
+        (None, true)
     };
-    fs::write(&oto_path, &encoded)
-        .map_err(|e| format!("cannot write {}: {}", oto_path.display(), e))?;
 
-    Ok(Summary {
+    let entry_rows: Vec<(String, String, Timing)> = specs
+        .iter()
+        .map(|s| {
+            (
+                s.alias.clone(),
+                wavs[s.wav_index].filename.clone(),
+                s.timing,
+            )
+        })
+        .collect();
+    let summary = Summary {
         oto_path,
         backup,
         oto_type: kind,
@@ -4540,7 +4583,20 @@ fn generate_as(opts: &Options, kind: OtoType) -> Result<Summary, String> {
         corpus_entries,
         corpus_used,
         learning,
-    })
+        dry_run: opts.dry_run,
+        entry_rows,
+    };
+    if let Some(report_path) = &opts.report {
+        write_report(report_path, &summary).map_err(|e| {
+            format!(
+                "cannot write report {}: {}",
+                report_path.display(),
+                e
+            )
+        })?;
+    }
+    let _ = written;
+    Ok(summary)
 }
 
 fn prompt_oto_type(detected: OtoType, reason: &str) -> Result<OtoType, String> {
@@ -4867,8 +4923,115 @@ fn prompt_failure(e: String, show_gui: bool) -> ExitCode {
     ExitCode::from(1)
 }
 
+/// Escape a string as a JSON string literal (zero-dependency).
+fn json_escape(s: &str, out: &mut String) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// Serialize a run summary (and its generated entries) as JSON for
+/// `--report PATH`; `-` writes to stdout.
+fn write_report(path: &Path, s: &Summary) -> Result<(), String> {
+    let mut j = String::with_capacity(64 + s.entry_rows.len() * 80);
+    j.push_str("{\n  \"tool\": \"moresampler-rs otogen\",\n");
+    j.push_str("  \"oto_path\": ");
+    json_escape(&s.oto_path.to_string_lossy(), &mut j);
+    j.push_str(",\n  \"dry_run\": ");
+    j.push_str(if s.dry_run { "true" } else { "false" });
+    j.push_str(",\n  \"type\": ");
+    json_escape(s.oto_type.label(), &mut j);
+    j.push_str(",\n  \"naming\": ");
+    json_escape(s.naming, &mut j);
+    j.push_str(",\n  \"encoding\": ");
+    json_escape(s.encoding, &mut j);
+    j.push_str(",\n  \"encoding_source\": ");
+    json_escape(&s.encoding_source, &mut j);
+    j.push_str(&format!(
+        ",\n  \"wav_files\": {},\n  \"entries\": {},\n  \"index_csv_aliases\": {},\n",
+        s.wav_found, s.entries, s.index_entries
+    ));
+    j.push_str("  \"skipped\": [");
+    for (i, w) in s.skipped.iter().enumerate() {
+        if i > 0 {
+            j.push_str(", ");
+        }
+        json_escape(w, &mut j);
+    }
+    j.push_str("],\n");
+    j.push_str(&format!(
+        "  \"effort\": {},\n  \"passes\": {},\n  \"selected_pass\": {},\n",
+        if s.oto_type == OtoType::CvEnglish {
+            "\"n/a\"".to_string()
+        } else {
+            format!("\"{}\"", s.effort.label())
+        },
+        s.passes,
+        s.selected_pass
+    ));
+    match s.quality {
+        Some(q) if q.is_finite() => j.push_str(&format!("  \"quality\": {:.4},\n", q)),
+        _ => j.push_str("  \"quality\": null,\n"),
+    }
+    match s.base_quality {
+        Some(q) if q.is_finite() => j.push_str(&format!("  \"base_quality\": {:.4},\n", q)),
+        _ => j.push_str("  \"base_quality\": null,\n"),
+    }
+    j.push_str("  \"learning\": ");
+    json_escape(&s.learning, &mut j);
+    j.push_str(",\n  \"backup\": ");
+    match &s.backup {
+        Some(b) => json_escape(&b.to_string_lossy(), &mut j),
+        None => j.push_str("null"),
+    }
+    j.push_str(",\n  \"entry_list\": [\n");
+    for (i, (alias, file, t)) in s.entry_rows.iter().enumerate() {
+        j.push_str("    {\"alias\": ");
+        json_escape(alias, &mut j);
+        j.push_str(", \"file\": ");
+        json_escape(file, &mut j);
+        j.push_str(&format!(
+            ", \"offset\": {}, \"consonant\": {}, \"cutoff\": {}, \"preutterance\": {}, \"overlap\": {}}}",
+            t.offset, t.consonant, t.cutoff, t.preutterance, t.overlap
+        ));
+        if i + 1 < s.entry_rows.len() {
+            j.push(',');
+        }
+        j.push('\n');
+    }
+    j.push_str("  ]\n}\n");
+
+    if path == Path::new("-") {
+        print!("{j}");
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+    } else {
+        fs::write(path, j.as_bytes())
+            .map_err(|e| format!("cannot write {}: {}", path.display(), e))?;
+    }
+    Ok(())
+}
+
 fn print_summary(s: &Summary) {
-    println!("moresampler-rs otogen: generated {}", s.oto_path.display());
+    if s.dry_run {
+        println!(
+            "moresampler-rs otogen: dry run; {} would be written as follows (nothing was changed)",
+            s.oto_path.display()
+        );
+    } else {
+        println!("moresampler-rs otogen: generated {}", s.oto_path.display());
+    }
     println!(
         "  type: {} | aliases: {} | encoding: {} ({}) | wav files: {} | entries: {} | index.csv aliases: {} | skipped: {}",
         s.oto_type.label(),
@@ -6919,6 +7082,69 @@ mod tests {
                 None => baseline = Some(text),
             }
         }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dry_run_and_report_preview_without_writes() {
+        let root = std::env::temp_dir().join("moresampler_rs_otogen_dryrun_test");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        // Small CV bank: two voiced samples with leading silence.
+        let mut tone = Vec::new();
+        let mut phase = 0.0f32;
+        for i in 0..(44100 / 2) {
+            phase += 2.0 * std::f32::consts::PI * 220.0 / 44100.0;
+            tone.push(if i < 2000 { 0.0 } else { 0.6 * phase.sin() });
+        }
+        crate::audio::write_wav(&root.join("ka.wav"), &tone, 44100, 16).unwrap();
+        crate::audio::write_wav(&root.join("shi.wav"), &tone, 44100, 16).unwrap();
+        fs::write(root.join("oto.ini"), "old.wav=old,0,1,2,3,4\n").unwrap();
+
+        let report = root.join("report.json");
+        let mut o = Options::new_test(root.clone());
+        o.dry_run = true;
+        o.report = Some(report.clone());
+        let s = generate_as(&o, OtoType::Cv).unwrap();
+        assert!(s.dry_run);
+        assert_eq!(s.entries, 2);
+        // Dry run: oto.ini untouched, no backup, no report... report written.
+        assert_eq!(
+            fs::read_to_string(root.join("oto.ini")).unwrap(),
+            "old.wav=old,0,1,2,3,4\n",
+            "dry run must not touch oto.ini"
+        );
+        assert!(!root.join("oto.ini.bak").exists(), "dry run must not back up");
+        let j = fs::read_to_string(&report).unwrap();
+        assert!(j.contains("\"tool\": \"moresampler-rs otogen\""), "{j}");
+        assert!(j.contains("\"dry_run\": true"), "{j}");
+        assert!(j.contains("\"type\": \"CV\""), "{j}");
+        assert!(j.contains("\"alias\": \"ka\""), "{j}");
+        assert!(j.contains("\"alias\": \"shi\""), "{j}");
+        assert!(j.contains("\"file\": \"ka.wav\""), "{j}");
+        // Every JSON entry carries the five timing numbers.
+        assert_eq!(j.matches("\"preutterance\":").count(), 2, "{j}");
+        // Trailing comma hygiene: the entry list must parse (no ",\n  ]").
+        assert!(!j.contains("},\n  ]"), "{j}");
+
+        // A real run with the same options writes oto.ini + backup and the
+        // report gains the same entries.
+        let mut o2 = Options::new_test(root.clone());
+        o2.report = Some(report.clone());
+        let s2 = generate_as(&o2, OtoType::Cv).unwrap();
+        assert!(!s2.dry_run);
+        assert!(s2.backup.is_some());
+        let text = fs::read_to_string(root.join("oto.ini")).unwrap();
+        assert!(text.contains("ka.wav=ka,"), "{text}");
+        let j2 = fs::read_to_string(&report).unwrap();
+        assert!(j2.contains("\"dry_run\": false"), "{j2}");
+
+        // `--report -` goes to stdout: run through the exported helper.
+        let mut o3 = Options::new_test(root.clone());
+        o3.dry_run = true;
+        o3.report = Some(PathBuf::from("-"));
+        assert!(generate_as(&o3, OtoType::Cv).is_ok());
+
         let _ = fs::remove_dir_all(&root);
     }
 }

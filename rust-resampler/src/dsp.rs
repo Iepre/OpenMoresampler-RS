@@ -221,6 +221,154 @@ pub fn analyze_classic(x: &[f32], fs: u32, fmin: f32, fmax: f32) -> Analysis {
     analyze_impl(x, fs, fmin, fmax, true)
 }
 
+/// Preferred worker-thread count for parallel DSP jobs (`MORESAMPLER_THREADS`
+/// overrides; one thread per logical CPU by default, clamped to 1..=32).
+pub fn worker_threads() -> usize {
+    let auto = || {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+    };
+    std::env::var("MORESAMPLER_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or_else(auto)
+        .clamp(1, 32)
+}
+
+/// Number of worker threads used for the YIN frame loop. The thread count
+/// never changes the analysis result; short inputs stay single-threaded
+/// because spawning workers would cost more than the analysis itself.
+fn analysis_threads(nframes: usize) -> usize {
+    if nframes < 128 {
+        1
+    } else {
+        worker_threads().min(nframes / 64).max(1)
+    }
+}
+
+/// YIN analysis of a single frame centred at `i * hop / d` samples of the
+/// decimated signal `xd`. Returns `(f0 Hz, clarity)`; `(0.0, 0.0)` when the
+/// frame is below the silence threshold or no pitch is found. `buf`,
+/// `diff` and `dnorm` are caller-provided scratch buffers so workers never
+/// share mutable state (and results are identical single- or
+/// multi-threaded).
+#[allow(clippy::too_many_arguments)]
+fn yin_frame(
+    xd: &[f32],
+    i: usize,
+    hop: usize,
+    d: usize,
+    fs_d: f64,
+    wlen: usize,
+    minlag: usize,
+    maxlag: usize,
+    rms_thr: f32,
+    fmin: f32,
+    fmax: f32,
+    buf: &mut [f32],
+    diff: &mut [f32],
+    dnorm: &mut [f32],
+) -> (f32, f32) {
+    let center = i as f64 * hop as f64 / d as f64;
+    let start = center.round() as isize - (wlen as isize) / 2;
+    let mut j = 0usize;
+    while j < buf.len() {
+        let idx = start + j as isize;
+        buf[j] = if idx >= 0 && (idx as usize) < xd.len() {
+            xd[idx as usize]
+        } else {
+            0.0
+        };
+        j += 1;
+    }
+
+    // Frame energy.
+    let mut e = 0.0f64;
+    for &v in &buf[..wlen] {
+        e += (v as f64) * (v as f64);
+    }
+    let rms = (e / wlen as f64).sqrt() as f32;
+    if rms < rms_thr {
+        return (0.0, 0.0);
+    }
+
+    // Squared difference function.
+    for tau in 1..=maxlag {
+        let mut acc = 0.0f32;
+        let a = &buf[..wlen];
+        let b = &buf[tau..tau + wlen];
+        for k in 0..wlen {
+            let df = a[k] - b[k];
+            acc += df * df;
+        }
+        diff[tau] = acc;
+    }
+
+    // Cumulative mean normalised difference.
+    let mut running = 0.0f32;
+    dnorm[0] = 1.0;
+    for tau in 1..=maxlag {
+        running += diff[tau];
+        dnorm[tau] = if running > 1.0e-12 {
+            diff[tau] * tau as f32 / running
+        } else {
+            1.0
+        };
+    }
+
+    let mut tau = minlag;
+    let mut best_tau = 0usize;
+    while tau <= maxlag {
+        if dnorm[tau] < 0.15 {
+            while tau + 1 <= maxlag && dnorm[tau + 1] < dnorm[tau] {
+                tau += 1;
+            }
+            best_tau = tau;
+            break;
+        }
+        tau += 1;
+    }
+    if best_tau == 0 {
+        let mut mn = 1.0f32;
+        let mut mt = 0usize;
+        for t in minlag..=maxlag {
+            if dnorm[t] < mn {
+                mn = dnorm[t];
+                mt = t;
+            }
+        }
+        if mn < 0.38 && mt > 0 {
+            best_tau = mt;
+        }
+    }
+    if best_tau == 0 {
+        return (0.0, 0.0);
+    }
+
+    // Parabolic refinement.
+    let mut tau_ref = best_tau as f32;
+    if best_tau > 1 && best_tau < maxlag {
+        let s0 = dnorm[best_tau - 1];
+        let s1 = dnorm[best_tau];
+        let s2 = dnorm[best_tau + 1];
+        let denom = 2.0 * (2.0 * s1 - s2 - s0);
+        if denom.abs() > 1.0e-9 {
+            let delta = (s2 - s0) / denom;
+            if delta.abs() < 1.0 {
+                tau_ref = best_tau as f32 + delta;
+            }
+        }
+    }
+    let f = fs_d as f32 / tau_ref;
+    if f >= fmin * 0.9 && f <= fmax * 1.1 {
+        (f, (1.0 - dnorm[best_tau]).clamp(0.0, 1.0))
+    } else {
+        (0.0, 0.0)
+    }
+}
+
 fn analyze_impl(x: &[f32], fs: u32, fmin: f32, fmax: f32, classic: bool) -> Analysis {
     let hop = {
         let target = fs as f32 * 0.005;
@@ -290,108 +438,67 @@ fn analyze_impl(x: &[f32], fs: u32, fmin: f32, fmax: f32, classic: bool) -> Anal
         .max(2)
         .min(maxlag.saturating_sub(1));
 
-    let mut buf = vec![0.0f32; wlen + maxlag + 1];
-    let mut diff = vec![0.0f32; maxlag + 1];
-    let mut dnorm = vec![0.0f32; maxlag + 1];
     let mut f0 = vec![0.0f32; nframes];
     let mut clarity = vec![0.0f32; nframes];
 
-    for i in 0..nframes {
-        let center = i as f64 * hop as f64 / d as f64;
-        let start = center.round() as isize - (wlen as isize) / 2;
-        let mut j = 0usize;
-        while j < buf.len() {
-            let idx = start + j as isize;
-            buf[j] = if idx >= 0 && (idx as usize) < nd {
-                xd[idx as usize]
-            } else {
-                0.0
-            };
-            j += 1;
-        }
-
-        // Frame energy.
-        let mut e = 0.0f64;
-        for &v in &buf[..wlen] {
-            e += (v as f64) * (v as f64);
-        }
-        let rms = (e / wlen as f64).sqrt() as f32;
-        if rms < rms_thr {
-            continue;
-        }
-
-        // Squared difference function.
-        for tau in 1..=maxlag {
-            let mut acc = 0.0f32;
-            let a = &buf[..wlen];
-            let b = &buf[tau..tau + wlen];
-            for k in 0..wlen {
-                let df = a[k] - b[k];
-                acc += df * df;
-            }
-            diff[tau] = acc;
-        }
-
-        // Cumulative mean normalised difference.
-        let mut running = 0.0f32;
-        dnorm[0] = 1.0;
-        for tau in 1..=maxlag {
-            running += diff[tau];
-            dnorm[tau] = if running > 1.0e-12 {
-                diff[tau] * tau as f32 / running
-            } else {
-                1.0
-            };
-        }
-
-        let mut tau = minlag;
-        let mut best_tau = 0usize;
-        while tau <= maxlag {
-            if dnorm[tau] < 0.15 {
-                while tau + 1 <= maxlag && dnorm[tau + 1] < dnorm[tau] {
-                    tau += 1;
-                }
-                best_tau = tau;
-                break;
-            }
-            tau += 1;
-        }
-        if best_tau == 0 {
-            let mut mn = 1.0f32;
-            let mut mt = 0usize;
-            for t in minlag..=maxlag {
-                if dnorm[t] < mn {
-                    mn = dnorm[t];
-                    mt = t;
-                }
-            }
-            if mn < 0.38 && mt > 0 {
-                best_tau = mt;
-            }
-        }
-        if best_tau == 0 {
-            continue;
-        }
-
-        // Parabolic refinement.
-        let mut tau_ref = best_tau as f32;
-        if best_tau > 1 && best_tau < maxlag {
-            let s0 = dnorm[best_tau - 1];
-            let s1 = dnorm[best_tau];
-            let s2 = dnorm[best_tau + 1];
-            let denom = 2.0 * (2.0 * s1 - s2 - s0);
-            if denom.abs() > 1.0e-9 {
-                let delta = (s2 - s0) / denom;
-                if delta.abs() < 1.0 {
-                    tau_ref = best_tau as f32 + delta;
-                }
-            }
-        }
-        let f = fs_d as f32 / tau_ref;
-        if f >= fmin * 0.9 && f <= fmax * 1.1 {
+    let threads = analysis_threads(nframes);
+    if threads <= 1 {
+        let mut buf = vec![0.0f32; wlen + maxlag + 1];
+        let mut diff = vec![0.0f32; maxlag + 1];
+        let mut dnorm = vec![0.0f32; maxlag + 1];
+        for i in 0..nframes {
+            let (f, c) = yin_frame(
+                &xd, i, hop, d, fs_d, wlen, minlag, maxlag, rms_thr, fmin, fmax, &mut buf, &mut diff,
+                &mut dnorm,
+            );
             f0[i] = f;
-            clarity[i] = (1.0 - dnorm[best_tau]).clamp(0.0, 1.0);
+            clarity[i] = c;
         }
+    } else {
+        // Each frame is independent, so the frame ranges can be split across
+        // worker threads with one scratch set per thread. The arithmetic per
+        // frame is unchanged, keeping the analysis bit-identical to the
+        // single-threaded path.
+        let chunk = nframes.div_ceil(threads);
+        let xd_ref: &[f32] = xd.as_slice();
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(threads);
+            for (ci, (fo, co)) in f0
+                .chunks_mut(chunk)
+                .zip(clarity.chunks_mut(chunk))
+                .enumerate()
+            {
+                let base = ci * chunk;
+                handles.push(scope.spawn(move || {
+                    let mut buf = vec![0.0f32; wlen + maxlag + 1];
+                    let mut diff = vec![0.0f32; maxlag + 1];
+                    let mut dnorm = vec![0.0f32; maxlag + 1];
+                    for (rel, (fslot, cslot)) in fo.iter_mut().zip(co.iter_mut()).enumerate() {
+                        let (f, c) = yin_frame(
+                            xd_ref,
+                            base + rel,
+                            hop,
+                            d,
+                            fs_d,
+                            wlen,
+                            minlag,
+                            maxlag,
+                            rms_thr,
+                            fmin,
+                            fmax,
+                            &mut buf,
+                            &mut diff,
+                            &mut dnorm,
+                        );
+                        *fslot = f;
+                        *cslot = c;
+                    }
+                }));
+            }
+            for h in handles {
+                let _ = h.join();
+            }
+        });
     }
 
     // ---- Clean up the F0 track ----

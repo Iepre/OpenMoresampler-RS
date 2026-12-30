@@ -75,7 +75,16 @@ moresampler-rs <out.wav> <in.wav> <offset_ms> <length|dur@tempo+corr>
 - **Presamp-style direct mode**: when the input basename without its first two
   characters equals the output basename (e.g. `xxout.wav` → `out.wav`), each
   call mixes directly into the output WAV, placing the new note `overlap`
-  seconds before the end of the existing audio.
+  seconds before the end of the existing audio. The very first call (no
+  output yet) starts at position 0 so the note's attack is not clipped,
+  matching presamp mode 1 of the reference `wavtool.c`.
+- **Concurrency and durability**: concurrent wavtool processes targeting the
+  same output serialize on `<output>.omrlock` (4 ms retry, 5 s timeout with
+  stale-lock recovery; a warning is printed if locking still fails). Chain
+  index updates are written to `<output>.omswt.tmp` and atomically swapped
+  into place. Note segments in chain rendering are decoded, resampled and
+  enveloped on worker threads and then summed in note order, so output is
+  bit-identical to sequential rendering.
 - **Rests**: an input named `R.wav` (case-insensitive) advances time without
   contributing audio and may be missing.
 - **Input/output audio**: inputs may be any WAV/AIFF format readable by
@@ -396,6 +405,8 @@ passes the folder as the only argument), or call it from the command line:
 | `--encoding auto\|utf-8\|shift_jis` | Output encoding of `oto.ini` (default: `auto`; asked interactively when omitted). Also accepts `utf8`, `sjis`, `cp932`, `windows-31j` and `1/2/3`. `auto` keeps the existing `oto.ini` encoding when detectable, else `character.yaml` `text_file_encoding`, else the dominant WAV filename script (Japanese → Shift_JIS), else UTF-8; it falls back to UTF-8 when a line cannot be CP932-encoded. An explicit `shift_jis` fails with a clear error (and no write) instead of corrupting the file |
 | `--corpus DIR` | Read-only `oto.ini` corpus root for learning (default: `Documents\OpenUtau\Singers`, or `MORESAMPLER_OTOGEN_CORPUS`) |
 | `--no-corpus` | Disable corpus learning (still runs the selected number of render passes) |
+| `--dry-run` | Render, score and validate as usual, but do not write `oto.ini` and do not touch `oto.ini.bak` |
+| `--report PATH` | Write a JSON run summary (configuration, passes, quality scores, backup path and every generated entry with its file and timing) to `PATH`; `-` prints the JSON to stdout. Combine with `--dry-run` for a write-free preview |
 | `--help`, `-h` | Show otogen help |
 
 Both `--option value` and `--option=value` (for example `--format=romaji`,
@@ -575,7 +586,10 @@ comments:
 1. **Analysis**: YIN over ~32 ms frames, hop = `hop_from_fs(fs)` (256 samples
    at 44.1 kHz), F0 range 80–800 Hz; voiced F0 is smoothed with a ~50 ms moving
    average and filled across unvoiced gaps, and per-frame periodicity clarity
-   (YIN difference minimum, `[0, 1]`) is stored as analysis metadata.
+   (YIN difference minimum, `[0, 1]`) is stored as analysis metadata. Frames
+   are evaluated by a `std::thread::scope` pool and stored in frame order;
+   `MORESAMPLER_THREADS` overrides the default worker count, clamped 1..=32,
+   and results are bit-identical at every thread count.
    **`.rsr` cache**: on a cache hit (`<input>.rsr`, `RSR1` header) the YIN
    pass is skipped; the header validates magic, version, sample rate, hop,
    F0 min/max, source file length and mtime, frame count and exact payload
@@ -620,7 +634,7 @@ comments:
 ```powershell
 # Rust (requires Rust MSVC; tested with Rust 1.100.1)
 cd rust-resampler
-cargo test            # 77 unit tests (parser, FFT, flags, OLA, .rsr cache, wavtool, otogen, effort/learner, CP932 codec, kana sequences, mora/naming tables, extended rows, breath aliases, C+V English stems/alias plans/detection, ...)
+cargo test            # 80 unit tests (parser, FFT, flags, OLA, .rsr cache, wavtool, otogen, effort/learner, CP932 codec, kana sequences, mora/naming tables, extended rows, breath aliases, C+V English stems/alias plans/detection, ...)
 cargo build --release # target\release\moresampler-rs.exe
 .\target\release\moresampler-rs.exe --selftest
 # End-to-end probes (Python 3 + the release exe; or --exe PATH)
@@ -642,17 +656,17 @@ included, and there is no C source or CMake build here.
 |---|---|
 | `src/main.rs` | Thin CLI dispatcher: mode routing, LLSM-only C core delegation (`delegate_to_core`), `--help/--version/--selftest`; otogen entry points are `#[cold]` so the resampler hot path stays separate |
 | `src/resampler.rs` | Resampler pipeline, `.rsr` cache load/save (validated by source length/mtime and settings, bypassed by `_f`), WAV output, `nul` mode, `--selftest`; never references otogen or scans voicebanks/corpus |
-| `src/wavtool.rs` | Native wavtool: argument/envelope parsing (`LAST_NOTE` slot defaults, `@tempo+corr`), `OMRSWT01` chain-call index, `temp.bat` last-note detection, presamp-style direct mixing, `R.wav` rests and mono WAV rendering |
+| `src/wavtool.rs` | Native wavtool: argument/envelope parsing (`LAST_NOTE` slot defaults, `@tempo+corr`), `OMRSWT01` chain-call index with atomic updates, cross-process `.omrlock` phrase locking, `temp.bat` last-note detection, parallel note rendering (mixed in note order), presamp-style direct mixing, `R.wav` rests and mono WAV rendering |
 | `src/args.rs` | UTAU-style argument parsing, note names (C4, Db4, A#3, F#1...), Hz pitch, pitch-bend decoding (`#n#`, `A+`, `B/`, `-`...) |
 | `src/flags.rs` | Flag table compatible with `flag.c` (g, t, Y, e, b, A, P, u, Mt, Mb, Md, Mm, Ms, ME, Mo, Mr, MC, MG, MD, _m, Me, _f, _o, _s, Mp) + OpenUtau `B`/`H` + meta flags `M<n>` |
 | `src/config.rs` | Loads `moreconfig.txt` next to the executable (global) and in the voicebank directory |
-| `src/otogen.rs` | Native Rust otogen: CV/VCV/CVVC + C+V English, naming, encoding and effort prompts, recursive WAV scan, `index.csv` parsing, timing analysis, effort levels (`low`/`default`/`high`/`custom`), multi-pass rendering and scoring, C+V deterministic single-pass timing, output encoding (UTF-8/Shift_JIS/auto), backup, drag-and-drop message box |
+| `src/otogen.rs` | Native Rust otogen: CV/VCV/CVVC + C+V English, naming, encoding and effort prompts, recursive WAV scan, `index.csv` parsing, timing analysis, effort levels (`low`/`default`/`high`/`custom`), multi-pass rendering and scoring, C+V deterministic single-pass timing, output encoding (UTF-8/Shift_JIS/auto), `--dry-run` preview, `--report` JSON summary, backup, drag-and-drop message box |
 | `src/otogen_english.rs` | C+V English (ARPAbet) stems: recording-shape parser (`C-V-C` takes, `_sil_` splits, vowels, r-colored vowels, diphthongs, blends, breath extras), phonemizer alias plans (`- C`/`C`/`C -`, `_C`, `- V`/`V`/`V -`, `V-` tails, `V C` + compact `ar`/`aen` families) and strong/weak bank detection score |
 | `src/otogen_learn.rs` | Read-only OpenUtau `Singers` corpus learner: recursive `oto.ini` reader (UTF-8/UTF-16/CP932), alias classification, per-bank medians, dedupe, aggregate timing priors |
 | `src/otogen_mora.rs` | 260-entry Japanese mora table and helpers: hiragana/katakana/romaji/Kunrei conversion, extended glide rows, VCV/CVVC token parsing, separator and pure-kana mora sequence splitting |
 | `src/cp932.rs` | Zero-dependency Shift_JIS / Windows-31J (CP932) codec: strict encode/decode with a full generated lookup table (half-width katakana, NEC/IBM extensions) |
 | `src/audio.rs` | WAV/AIFF reading and writing, cubic interpolation, sinc resampling |
-| `src/dsp.rs` | YIN F0 analysis (classic + improved cleanup) with periodicity clarity, `.rsr` cache reader/writer (atomic save), time mapping, TD-PSOLA with per-segment polarity lock and sub-sample pitch marks, formant/gender warp, confidence-gated gain/normalisation |
+| `src/dsp.rs` | YIN F0 analysis (classic + improved cleanup) with periodicity clarity, parallel frame loop (`MORESAMPLER_THREADS`, bit-identical at any thread count), `.rsr` cache reader/writer (atomic save), time mapping, TD-PSOLA with per-segment polarity lock and sub-sample pitch marks, formant/gender warp, confidence-gated gain/normalisation |
 | `src/effects.rs` | FFT/STFT, biquads, flag effects (`Mt`, `Mo`, `Mr`, `ME`, `Mm`, `Mb`, `MC`, `Md`, `b`, `A`, `Ms`, `MG`, `MD`, `B`, `H`), OLA growl/distortion |
 | `tests/probes/` | End-to-end probes (`classic_identity.py`, `wavtool_e2e.py`, `cv_english_e2e.py`, `otogen_e2e.py`, `rsr_cache_probe.py`) and `run_probes.py` |
 

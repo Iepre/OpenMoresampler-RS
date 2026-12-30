@@ -1,5 +1,62 @@
 # Changelog
 
+## v1.5.0 — December 2026 (Parallel DSP, safer wavtool, otogen preview)
+
+### New features
+
+- **Otogen `--dry-run` and `--report PATH`** — `--dry-run` renders, scores
+  and validates everything (prompts, effort, encoding checks) but never
+  writes `oto.ini` and never touches `oto.ini.bak`. `--report PATH` writes a
+  dependency-free JSON run summary (type, naming, encoding, effort, passes,
+  quality scores, backup path and every generated entry with file and
+  `offset`/`consonant`/`cutoff`/`preutterance`/`overlap`); `--report -`
+  prints the same JSON to stdout. Combine `--dry-run --report -` for a
+  completely write-free preview. A new unit test and E2E checks cover the
+  JSON shape and the no-write guarantees.
+- **Parallel YIN analysis** — the resampler's frame loop now runs on worker
+  threads (`std::thread::scope`). Because every YIN frame is independent and
+  results are stored in frame order, output is bit-identical at any thread
+  count. `MORESAMPLER_THREADS` overrides the automatic choice (default: one
+  thread per logical CPU, clamped to 1..=32; short inputs stay
+  single-threaded). Verified byte-identical to v1.4 for 1, 2, 8 and 32
+  threads on short and long inputs.
+- **Parallel wavtool phrase rendering** — native wavtool decodes, resamples
+  and envelopes chain-note segments in parallel, then mixes them strictly in
+  note order, so the rendered phrase remains bit-identical to the sequential
+  path. Useful for long phrases with many short notes.
+
+### Fixes
+
+- **First presamp/direct note no longer loses its attack** — in direct mode
+  when the output did not exist yet, the first note was placed at
+  `-overlap`, clipping the leading overlap from the phrase (a 5 ms per-note
+  loss in accumulated phrases). The first direct call now starts at position
+  0, matching the reference `wavtool.c` presamp mode 1. New parallel tests
+  assert every note is accumulated and total length matches
+  `sum(length) - overlap * (n - 1)`.
+
+### Reliability
+
+- **Cross-process phrase lock** — concurrent wavtool invocations targeting
+  the same phrase output (e.g. parallel UTAU/OpenUtau calls) serialize on
+  `<output>.omrlock` (`create_new`, 4 ms retry, 5 s timeout with stale-lock
+  recovery and a warning if locking still fails), so simultaneous calls no
+  longer corrupt the `OMRSWT01` chain index.
+- **Atomic chain-index updates** — the index is written to
+  `<output>.omswt.tmp` in the same directory and swapped into place before
+  returning, preventing readers from observing a partially written index.
+  Unit tests verify that parallel chain/presamp calls keep every note and
+  leave no `.omrlock`/`.omswt.tmp` files behind.
+- **80 unit tests** (up from 77), plus new `--dry-run`/`--report` assertions
+  in `otogen_e2e.py`.
+
+### Compatibility
+
+- Classic resampler identity is unchanged (`--effort low`, `--passes 1` and
+  `--effort custom=1` remain byte-identical to v1.3/v1.4, SHA prefix
+  `373ed44d738de340`); resampler output is byte-identical to v1.4 at every
+  thread count, and C+V English otogen output is unchanged.
+
 ## v1.4.0 — December 2026 (Native wavtool, deterministic C+V, E2E probes)
 
 ### New features

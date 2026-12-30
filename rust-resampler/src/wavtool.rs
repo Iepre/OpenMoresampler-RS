@@ -417,13 +417,107 @@ pub fn decode_index(data: &[u8]) -> Result<Vec<NoteArgs>, String> {
 
 /// Append one entry to the chain index at `path`. A missing or foreign file
 /// is replaced by a fresh index (stale phrase WAVs are never appended to).
+/// The write goes through a temp file + rename so a crash mid-write can
+/// never leave a truncated index behind. Callers hold the phrase lock, so
+/// removing the destination before the rename is race-free.
 fn append_index(path: &Path, note: &NoteArgs) -> Result<(), String> {
     let mut data = match fs::read(path) {
         Ok(d) if d.starts_with(INDEX_MAGIC) => d,
         _ => INDEX_MAGIC.to_vec(),
     };
     encode_entry(note, &mut data);
-    fs::write(path, &data).map_err(|e| format!("cannot write {}: {}", path.display(), e))
+    let tmp = index_tmp_path(path);
+    fs::write(&tmp, &data)
+        .and_then(|_| {
+            if path.exists() {
+                fs::remove_file(path)?;
+            }
+            fs::rename(&tmp, path)
+        })
+        .map_err(|e| format!("cannot write {}: {}", path.display(), e))
+}
+
+fn index_tmp_path(path: &Path) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .map(|s| s.to_os_string())
+        .unwrap_or_else(|| "index".into());
+    name.push(".omswt.tmp");
+    match path.parent() {
+        Some(dir) => dir.join(name),
+        None => PathBuf::from(name),
+    }
+}
+
+/// Cooperative inter-process lock serializing wavtool calls that target the
+/// same output path (OpenUtau renders notes in parallel). The lock is a
+/// `<output>.omrlock` marker created atomically with `create_new`; a stale
+/// marker left by a crashed process is stolen after `LOCK_TIMEOUT_MS`.
+struct PhraseLock {
+    path: PathBuf,
+    held: bool,
+}
+
+const LOCK_RETRY_MS: u64 = 4;
+const LOCK_TIMEOUT_MS: u64 = 5000;
+
+impl PhraseLock {
+    fn acquire(output: &Path) -> Self {
+        let path = lock_path(output);
+        let start = std::time::Instant::now();
+        loop {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(_) => return PhraseLock { path, held: true },
+                Err(_) => {
+                    if start.elapsed().as_millis() as u64 >= LOCK_TIMEOUT_MS {
+                        let _ = fs::remove_file(&path);
+                        return match fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&path)
+                        {
+                            Ok(_) => PhraseLock { path, held: true },
+                            Err(_) => {
+                                // Proceed unlocked rather than failing the
+                                // render; a missing lock degrades to the
+                                // v1.4 best-effort behaviour.
+                                print_stderr(&format!(
+                                    "moresampler-rs wavtool: warning: cannot lock {}",
+                                    output.display()
+                                ));
+                                PhraseLock { path, held: false }
+                            }
+                        };
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(LOCK_RETRY_MS));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for PhraseLock {
+    fn drop(&mut self) {
+        if self.held {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn lock_path(output: &Path) -> PathBuf {
+    let mut name = output
+        .file_name()
+        .map(|s| s.to_os_string())
+        .unwrap_or_else(|| "output".into());
+    name.push(".omrlock");
+    match output.parent() {
+        Some(dir) => dir.join(name),
+        None => PathBuf::from(name),
+    }
 }
 
 /// True when the call follows the presamp convention: input basename without
@@ -565,8 +659,10 @@ fn is_rest_input(input: &Path) -> bool {
         .is_some_and(|n| n.eq_ignore_ascii_case("R.wav"))
 }
 
-/// Mix all chain entries into one phrase. Returns the interleaved-free mono
-/// phrase samples at `fs`.
+/// Mix all chain entries into one phrase. Returns the mono phrase samples
+/// at `fs`. Note segments are decoded/resampled in parallel (the expensive
+/// part) and then accumulated strictly in note order, so the output is
+/// bit-identical to a fully sequential render.
 pub fn mix_notes(notes: &[NoteArgs], fs: u32) -> Vec<f32> {
     let mut placements: Vec<(f64, f64)> = Vec::with_capacity(notes.len());
     let mut cursor = 0.0f64;
@@ -588,17 +684,27 @@ pub fn mix_notes(notes: &[NoteArgs], fs: u32) -> Vec<f32> {
     };
     let mut out = vec![0.0f32; total];
     let fs_f = fs as f64;
-    for (n, &(place, length)) in notes.iter().zip(placements.iter()) {
-        if length <= 0.0 || is_rest_input(&n.input) {
-            continue;
-        }
-        let Ok(seg) = render_note_segment(
-            &NoteArgs {
-                length,
-                ..n.clone()
-            },
-            fs,
-        ) else {
+
+    // Render every note's segment; None = rest/empty/unreadable.
+    let renderable: Vec<Option<NoteArgs>> = notes
+        .iter()
+        .zip(placements.iter())
+        .map(|(n, &(_, length))| {
+            if length <= 0.0 || is_rest_input(&n.input) {
+                None
+            } else {
+                Some(NoteArgs {
+                    length,
+                    ..n.clone()
+                })
+            }
+        })
+        .collect();
+    let segments: Vec<Result<Vec<f32>, String>> =
+        render_note_segments_parallel(&renderable, fs);
+
+    for ((n, &(place, _)), seg) in notes.iter().zip(placements.iter()).zip(segments.iter()) {
+        let Ok(seg) = seg else {
             print_stderr(&format!(
                 "moresampler-rs wavtool: warning: cannot read {}; note skipped",
                 n.input.display()
@@ -617,6 +723,47 @@ pub fn mix_notes(notes: &[NoteArgs], fs: u32) -> Vec<f32> {
         }
     }
     out
+}
+
+/// Render note segments in parallel when it pays off. Each segment is a pure
+/// function of its note (read + resample + envelope), so results are
+/// identical single- or multi-threaded.
+fn render_note_segments_parallel(
+    notes: &[Option<NoteArgs>],
+    fs: u32,
+) -> Vec<Result<Vec<f32>, String>> {
+    let n = notes.len();
+    let threads = crate::dsp::worker_threads().min(n.max(1));
+    if threads <= 1 || n <= 2 {
+        return notes
+            .iter()
+            .map(|no| match no {
+                Some(note) => render_note_segment(note, fs),
+                None => Ok(Vec::new()),
+            })
+            .collect();
+    }
+    let chunk = n.div_ceil(threads);
+    let mut results: Vec<Result<Vec<f32>, String>> = vec![Ok(Vec::new()); n];
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(threads);
+        for (ci, slot) in results.chunks_mut(chunk).enumerate() {
+            let base = ci * chunk;
+            let source = &notes[base..base + slot.len()];
+            handles.push(scope.spawn(move || {
+                for (k, out) in slot.iter_mut().enumerate() {
+                    *out = match &source[k] {
+                        Some(note) => render_note_segment(note, fs),
+                        None => Ok(Vec::new()),
+                    };
+                }
+            }));
+        }
+        for h in handles {
+            let _ = h.join();
+        }
+    });
+    results
 }
 
 fn output_fs(cfg: &Config) -> u32 {
@@ -655,13 +802,19 @@ fn run_direct(note: &NoteArgs, cfg: &Config) -> Result<(), String> {
     let seg = render_note_segment(note, fs)?;
     // Place the note `overlap` seconds before the end of the existing audio
     // (same rounding as `mix_notes`, so both conventions agree on length).
+    // The very first call (no audio yet) starts at 0 — the reference
+    // wavtool's presamp mode 1 superimposes at position 0 without overlap.
     let old_sec = existing.len() as f64 / fs as f64;
     let overlap = if note.overlap.is_finite() {
         note.overlap.max(0.0)
     } else {
         0.0
     };
-    let place = ((old_sec - overlap) * fs as f64).round() as i64;
+    let place = if existing.is_empty() {
+        0i64
+    } else {
+        ((old_sec - overlap) * fs as f64).round() as i64
+    };
     let total = (place + seg.len() as i64).max(0) as usize;
     let mut out = vec![0.0f32; total];
     let copy = existing.len().min(total);
@@ -694,10 +847,16 @@ pub fn run_wavtool(argv: &[OsString]) -> ExitCode {
     let mut cfg = Config::default();
     cfg.load_file(&exe_dir().join("moreconfig.txt"), true);
 
-    let result = if is_presamp_style(&note.output, &note.input) {
-        run_direct(&note, &cfg)
-    } else {
-        run_chain(&note, &cfg)
+    // Parallel note renders serialize on the output path: the chain index
+    // append / render and the presamp read-modify-write are both
+    // read-modify-write cycles over the same file.
+    let result = {
+        let _lock = PhraseLock::acquire(&note.output);
+        if is_presamp_style(&note.output, &note.input) {
+            run_direct(&note, &cfg)
+        } else {
+            run_chain(&note, &cfg)
+        }
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -1033,5 +1192,118 @@ mod tests {
         bytes.extend_from_slice(b"\\res-1234.wav\r\n");
         fs::write(dir.join("temp.bat"), &bytes).unwrap();
         assert!(temp_bat_marks_last(&dir, Path::new("res-1234.wav")));
+    }
+
+    #[test]
+    fn parallel_chain_appends_keep_all_notes() {
+        // OpenUtau renders notes of one phrase in parallel; the phrase lock
+        // must serialize the index writes so no note is lost.
+        let dir = tmp_dir("parallel");
+        let out = dir.join("phrase.wav");
+        let inputs: Vec<PathBuf> = (0..8)
+            .map(|k| {
+                let p = dir.join(format!("res-{k:04}.wav"));
+                write_wav(&p, &tone(2000, 0.25 + 0.05 * k as f32), 44100, 16).unwrap();
+                p
+            })
+            .collect();
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for input in inputs.iter().take(7) {
+                let out = out.clone();
+                let input = input.clone();
+                handles.push(scope.spawn(move || {
+                    let mut argv: Vec<OsString> = vec![
+                        out.clone().into(),
+                        input.clone().into(),
+                        "0".into(),
+                        "20".into(),
+                    ];
+                    for v in ["0", "0", "0", "100", "100", "100", "100", "2", "0", "0", "100"] {
+                        argv.push(v.into());
+                    }
+                    run_wavtool(&argv)
+                }));
+            }
+            for h in handles {
+                assert_eq!(h.join().unwrap(), ExitCode::SUCCESS);
+            }
+        });
+        // The phrase renders on the final (LAST_NOTE) call.
+        let mut argv: Vec<OsString> = vec![
+            out.clone().into(),
+            inputs[7].clone().into(),
+            "0".into(),
+            "20".into(),
+        ];
+        for v in ["0", "0", "0", "100", "100", "100", "100", "2", "0", "0", "100"] {
+            argv.push(v.into());
+        }
+        argv.push("LAST_NOTE".into());
+        assert_eq!(run_wavtool(&argv), ExitCode::SUCCESS);
+        let data = fs::read(&out).unwrap();
+        assert!(data.starts_with(b"RIFF"), "phrase was rendered");
+        let audio = read_audio(&out).unwrap();
+        // 8 notes x 20 ms - 7 x 2 ms overlap = 146 ms.
+        let expect = ((0.02 * 8.0 - 0.002 * 7.0) * 44100.0f64).round() as usize;
+        assert!(
+            (audio.samples.len() as isize - expect as isize).abs() <= 2,
+            "{} vs {expect}",
+            audio.samples.len()
+        );
+        // No lock/temp leftovers in the phrase directory.
+        for f in fs::read_dir(&dir).unwrap() {
+            let name = f.unwrap().file_name();
+            let name = name.to_string_lossy();
+            assert!(
+                !name.ends_with(".omrlock") && !name.ends_with(".omswt.tmp"),
+                "leftover {name}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_presamp_accumulation_keeps_all_notes() {
+        let dir = tmp_dir("parallel_presamp");
+        let out = dir.join("out.wav");
+        let input = dir.join("xxout.wav");
+        write_wav(&input, &tone(4000, 0.5), 44100, 16).unwrap();
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..6 {
+                let mut argv: Vec<OsString> = vec![
+                    out.clone().into(),
+                    input.clone().into(),
+                    "0".into(),
+                    "20".into(),
+                ];
+                for v in ["0", "0", "0", "100", "100", "100", "100", "5", "0", "0", "100"] {
+                    argv.push(v.into());
+                }
+                handles.push(scope.spawn(move || run_wavtool(&argv)));
+            }
+            for h in handles {
+                assert_eq!(h.join().unwrap(), ExitCode::SUCCESS);
+            }
+        });
+        // All notes overlap the previous tail by 5 ms, so whatever the
+        // arrival order: 6 x 20 ms - 5 x 5 ms = 95 ms.
+        let audio = read_audio(&out).unwrap();
+        let expect = ((0.02 * 6.0 - 0.005 * 5.0) * 44100.0f64).round() as usize;
+        assert!(
+            (audio.samples.len() as isize - expect as isize).abs() <= 2,
+            "{} vs {expect}",
+            audio.samples.len()
+        );
+        for f in fs::read_dir(&dir).unwrap() {
+            let name = f.unwrap().file_name();
+            let name = name.to_string_lossy();
+            assert!(
+                !name.ends_with(".omrlock") && !name.ends_with(".omswt.tmp"),
+                "leftover {name}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

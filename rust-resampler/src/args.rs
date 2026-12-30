@@ -113,6 +113,11 @@ pub fn usage_text() -> &'static str {
              --passes N                pass count for custom effort (1-64)\n\
              --corpus DIR              read-only oto.ini corpus root\n\
              --no-corpus               disable corpus learning\n\
+             --dry-run                 preview: render but do not write\n\
+                                       oto.ini (oto.ini.bak is untouched)\n\
+             --report PATH             write a JSON run summary to PATH\n\
+                                       ('-' = stdout; pairs well with\n\
+                                       --dry-run)\n\
              --help, -h                show full otogen help\n\
        moresampler-rs <file.llsm>\n\
            Synthesize an LLSM/LMIX data pack to output.wav (delegated to an\n\

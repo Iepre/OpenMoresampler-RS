@@ -15,7 +15,7 @@ All commands run inside `rust-resampler/`:
 
 - Build release binary: `cargo build --release`
   → `rust-resampler/target/release/moresampler-rs.exe`
-- Run all tests: `cargo test` (77 tests)
+- Run all tests: `cargo test` (80 tests)
 - Run end-to-end probes: `python tests/probes/run_probes.py`
 - DSP self-test: `cargo run --release -- --selftest`
 - Print version: `cargo run --release -- --version`
@@ -72,7 +72,17 @@ All commands run inside `rust-resampler/`:
   (including `LAST_NOTE` slot resets and `dur@tempo+corr` lengths), stores the
   chain index with the `OMRSWT01` magic at the output path, mixes overlapping
   notes additively (no LMIX spectral crossfade), treats `R.wav` as silence
-  and never requires a companion C core.
+  and never requires a companion C core. Chain index updates are written
+  atomically (`<output>.omswt.tmp` + rename) under a cross-process
+  `<output>.omrlock` phrase lock, and note rendering parallelizes only pure
+  per-note work before mixing in note order, so output stays bit-identical.
+- **Otogen preview contract**: `--dry-run` must not write `oto.ini` or
+  `oto.ini.bak`; `--report PATH` writes the JSON summary (`-` = stdout) and
+  must include every generated entry; both work together for a write-free
+  preview.
+- **Parallel analysis contract**: YIN frames are independent and stored in
+  frame order, so `MORESAMPLER_THREADS` (and the automatic worker count) must
+  never change analysis or render output (bit-identical to v1.4).
 - Release profile: `opt-level 3`, fat LTO, 1 codegen unit, `panic = "abort"`,
   stripped binary.
 
