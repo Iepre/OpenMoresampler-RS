@@ -1,6 +1,6 @@
 [package]
 name = "moresampler-rs"
-version = "1.7.6"
+version = "1.8.0"
 edition = "2021"
 description = "Native 64-bit UTAU/OpenUtau resampler written in Rust"
 license = "MIT"

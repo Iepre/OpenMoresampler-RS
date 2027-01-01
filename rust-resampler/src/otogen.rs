@@ -35,8 +35,8 @@ Usage:
 
 Drag-and-drop:
   Drop a folder containing .wav files (and optionally index.csv) onto
-  moresampler-rs.exe. When asked, choose CV, VCV, CVVC, C+V English or
-  Arpasing and otogen renders the oto.ini for that voicebank type. The
+  moresampler-rs.exe. When asked, choose CV, VCV, CVVC, C+V English, Arpasing
+  or Chinese CVVC and otogen renders the oto.ini for that voicebank type. The
   folder is scanned
   recursively, unrelated files are ignored, and an existing oto.ini is
   backed up to oto.ini.bak first.
@@ -72,6 +72,15 @@ Oto types:
         so the timings adapt to the actual audio instead of the fixed
         recording grid. Corpus learning stays off; the effort level
         selects the number of refinement passes.
+  CHINESE  Chinese CVVC (pinyin) banks: `_`-joined pinyin syllable chains
+        such as _ba_pa_ma_fa_da_ta_na_la.wav, colour files
+        _a_IN_a_OUT_a_L_R.wav, release files _pa_R_ta_R_ka_R_qi_R.wav and
+        _br_ap_sp.wav. Recordings yield pinyin aliases (ba, pa, ma), VC
+        aliases (a p, an t, ...), colour aliases (- a, a B, a H, a L, a R,
+        a br, a ap, a sp), release aliases (- p, - t, ...) and extras
+        (br, BR, ap, AP, sp, SP, - R, - br, - ap, - sp). Timing is
+        deterministic single-pass (audio-measured anchors, no corpus
+        learning), so the naming and effort questions are skipped.
   Multi-mora recordings separated by \"-\", \"_\" or \"/\" (for example
   ka-ki-ku-ke-ko-ka-N-ka.wav, a_a_i_a_u.wav, ka/ki/ku.wav) are split into
   moras and segmented across the audio. Pure kana names are also split
@@ -80,25 +89,26 @@ Oto types:
   Leading separators before a single mora (_ka, -ka, _か) are treated as
   dedicated VCV entries.
   Interactive mode always shows the auto-detected bank type and script
-  suggestion, then asks CV / VCV / CVVC / C+V English / Arpasing, how aliases
-  should be named (Japanese banks), the output encoding (UTF-8 / Shift_JIS /
-  Auto) and the effort level (Low / Default / High / Custom, with 1-64 render
-  passes for Custom; Japanese and Arpasing banks) before rendering. Use
-  --type (or the compatible --vcv / --cvvc flags), --format / --naming,
-  --encoding and --effort / --passes to skip the questions; --yes uses CV,
-  auto encoding and Default effort, except that an auto-detected English
-  ARPAbet bank keeps its own type.
+  suggestion, then asks CV / VCV / CVVC / C+V English / Arpasing / Chinese
+  CVVC, how aliases should be named (Japanese banks), the output encoding
+  (UTF-8 / Shift_JIS / Auto) and the effort level (Low / Default / High /
+  Custom, with 1-64 render passes for Custom; Japanese and Arpasing banks)
+  before rendering. Use --type (or the compatible --vcv / --cvvc flags),
+  --format / --naming, --encoding and --effort / --passes to skip the
+  questions; --yes uses CV, auto encoding and Default effort, except that an
+  auto-detected English ARPAbet or Chinese CVVC bank keeps its own type.
   Enter accepts the suggestion; q cancels (exit code 0) and closing stdin
   (EOF) cancels with an error (exit code 1) in both cases without changing
   oto.ini.
 
 Options:
-  --type cv|vcv|cvvc|c+v|arpasing|auto
-                            render CV, VCV, CVVC, C+V English or Arpasing
-                            oto.ini without asking; c+v is also accepted as
-                            cpv, cv+, cveng, cven, english-cv or 4, arpasing
-                            as arpabet, arp, en-arpasing or 5; auto detects
-                            the bank type and still asks
+  --type cv|vcv|cvvc|c+v|arpasing|chinese|auto
+                            render CV, VCV, CVVC, C+V English, Arpasing or
+                            Chinese CVVC oto.ini without asking; c+v is also
+                            accepted as cpv, cv+, cveng, cven, english-cv or
+                            4, arpasing as arpabet, arp, en-arpasing or 5,
+                            chinese as cn, zh, pinyin, cvvc-chinese or 6;
+                            auto detects the bank type and still asks
   --format auto|romaji|hiragana|katakana|kunrei|english|1|2|3|
            romaji_hiragana|romaji_hiragana_katakana|all
                             alias naming and default VCV/CVVC style; auto
@@ -332,6 +342,10 @@ pub enum OtoType {
     /// streams joined by `_` (`aa_aa_iy_aa_er_aa`, `p_aa_r_k_d_aa_...`)
     /// with `- p1`, `p1 p2`, ..., `pN -` aliases.
     Arpasing,
+    /// Chinese CVVC (pinyin) bank: `_`-joined pinyin syllable chains
+    /// (`_ba_pa_ma_fa_da_ta_na_la.wav`) with `pinyin` and `final initial`
+    /// aliases plus `IN`/`OUT`/`L`/`R` vowel-colour files.
+    ChineseCvvc,
 }
 
 impl OtoType {
@@ -343,6 +357,7 @@ impl OtoType {
             OtoType::VcvCvvc => "VCV+CVVC",
             OtoType::CvEnglish => "C+V English",
             OtoType::Arpasing => "ARPAbet English (Arpasing)",
+            OtoType::ChineseCvvc => "Chinese CVVC",
         }
     }
 
@@ -350,6 +365,12 @@ impl OtoType {
     /// timing, ARPAbet aliases, no corpus learning, no Japanese naming.
     pub fn is_arpabet(self) -> bool {
         matches!(self, OtoType::CvEnglish | OtoType::Arpasing)
+    }
+
+    /// Chinese CVVC banks always use romaji pinyin aliases, so the Japanese
+    /// alias-naming prompt does not apply.
+    pub fn is_chinese(self) -> bool {
+        matches!(self, OtoType::ChineseCvvc)
     }
 }
 
@@ -746,8 +767,10 @@ fn parse_type_choice(a: &str) -> Result<OtoType, String> {
         | "4" => Ok(OtoType::CvEnglish),
         "arpasing" | "arpabet" | "arpabet-sing" | "en-arpasing" | "en-arpabet" | "arp"
         | "arpasing-english" | "english-arpasing" | "5" => Ok(OtoType::Arpasing),
+        "chinese" | "chinese-cvvc" | "cvvc-chinese" | "cn-cvvc" | "cvvc-cn" | "cn" | "zh"
+        | "zh-cvvc" | "pinyin" | "6" => Ok(OtoType::ChineseCvvc),
         _ => Err(format!(
-            "invalid oto type '{}' (expected cv, vcv, cvvc, c+v, arpasing or auto)",
+            "invalid oto type '{}' (expected cv, vcv, cvvc, c+v, arpasing, chinese or auto)",
             a
         )),
     }
@@ -1667,10 +1690,24 @@ fn local_flux_onset_ms(f: &AudioFeatures, start: f64, end: f64) -> Option<f64> {
     best_i.map(|i| (i as f64 * f.flux_hop_ms).clamp(start, end))
 }
 
+/// Very quiet recordings (peak amplitude below ~5% of full scale) are
+/// analysed after an in-memory gain boost so RMS thresholds, YIN voicing and
+/// spectral flux behave like they do on normal-level material. The WAV file
+/// itself is never modified; the boosted samples exist only for this call.
 fn analyze_features(path: &Path, classic_yin: bool) -> Result<AudioFeatures, String> {
-    let audio = read_audio(path)?;
+    let mut audio = read_audio(path)?;
     if audio.sample_rate == 0 || audio.samples.is_empty() {
         return Err("empty audio".to_string());
+    }
+    let peak_abs = audio
+        .samples
+        .iter()
+        .fold(0.0f32, |m, &v| m.max(v.abs()));
+    if peak_abs > 1.0e-6 && peak_abs < 0.05 {
+        let gain = (0.5 / peak_abs).min(64.0);
+        for v in &mut audio.samples {
+            *v *= gain;
+        }
     }
     let fs = audio.sample_rate as f64;
     let duration_ms = audio.samples.len() as f64 / fs * 1000.0;
@@ -2800,6 +2837,27 @@ fn detect_bank_type(opts: &Options) -> (OtoType, String) {
         }
     }
 
+    // Chinese CVVC (pinyin syllable chains): `_ba_pa_ma_fa_...` style
+    // recordings. Long pinyin chains (>= 4 syllables) plus `IN`/`OUT`/`L`/`R`
+    // colour files make the detection unambiguous; a few stray CVVC-shaped
+    // aliases cannot reach the thresholds.
+    {
+        let stems: Vec<&str> = candidates.iter().map(|c| c.alias_raw.trim()).collect();
+        let score = crate::otogen_chinese::chinese_bank_score(&stems);
+        let path_cn = has_path("chinese") || has_path("cn") || has_path("zh");
+        if (score.chains >= 3 && score.chains * 2 >= score.matched)
+            || (score.chains >= 1 && score.inout >= 1 && path_cn)
+        {
+            return (
+                OtoType::ChineseCvvc,
+                format!(
+                    "Chinese CVVC recordings detected: {} of {} stems parse as pinyin syllable chains, {} long chains, {} IN/OUT colour files",
+                    score.matched, score.total, score.chains, score.inout
+                ),
+            );
+        }
+    }
+
     if oto_cvvc > 0 && oto_cvvc >= oto_vcv / 2 {
         return (
             OtoType::Cvvc,
@@ -2866,9 +2924,9 @@ fn kind_flags(kind: OtoType) -> (bool, bool) {
         OtoType::Vcv => (true, false),
         OtoType::Cvvc => (false, true),
         OtoType::VcvCvvc => (true, true),
-        // Both English ARPAbet styles use their own alias plans, never the
-        // Japanese VCV/CVVC expansion.
-        OtoType::CvEnglish | OtoType::Arpasing => (false, false),
+        // English ARPAbet and Chinese CVVC styles use their own alias
+        // plans, never the Japanese VCV/CVVC expansion.
+        OtoType::CvEnglish | OtoType::Arpasing | OtoType::ChineseCvvc => (false, false),
     }
 }
 
@@ -4420,12 +4478,296 @@ fn render_arpasing_specs(rc: &RenderCtx, p: &RenderParams) -> Vec<EntrySpec> {
     specs
 }
 
+/// Render the oto entries of a Chinese CVVC (pinyin) bank:
+///
+/// - syllable chains `_ba_pa_ma_fa_...` emit one `pinyin` alias per
+///   non-borrowed syllable (anchored on the syllable's measured voiced
+///   onset) plus deduplicated `final initial` VC aliases anchored on the
+///   next syllable's onset;
+/// - `_x_IN_x_OUT_x_L_R` colour files emit `- initial`/`- final` and
+///   `<final> B/H/L/R/br/ap/sp` aliases on their measured segments;
+/// - release files `_pa_R_ta_R_...` emit `- initial` and full syllables;
+/// - `_br_ap_sp` emits the breath/aspiration/stop extra aliases.
+fn render_chinese_specs(rc: &RenderCtx, p: &RenderParams) -> Vec<EntrySpec> {
+    use crate::otogen_chinese::{self, ChineseStem};
+    let mut specs: Vec<EntrySpec> = Vec::new();
+    // Chinese CVVC alias names are globally unique: the first recording that
+    // produces an alias owns it (no numeric renaming, like C+V English).
+    let mut used: HashSet<String> = HashSet::new();
+    for ctx in rc.contexts {
+        if rc.failed[ctx.wav_index] {
+            continue;
+        }
+        let Some(f) = rc.features[ctx.wav_index].as_ref() else {
+            continue;
+        };
+        let stem = match otogen_chinese::parse_chinese_stem(&ctx.alias_raw) {
+            Some(s) => s,
+            None => {
+                let alias = format_alias_value(
+                    &normalize_alias(&ctx.alias_raw, "sample"),
+                    &rc.opts.suffix,
+                );
+                if alias.is_empty() {
+                    continue;
+                }
+                let t = base_timing(f, false, p, &p.cv_tune);
+                specs.push(EntrySpec {
+                    wav_index: ctx.wav_index,
+                    alias,
+                    timing: t,
+                    priority: 0,
+                    role: TimingRole::Base,
+                });
+                continue;
+            }
+        };
+        let dur = f.duration_ms;
+        let clamp = |v: f64, lo: f64, hi: f64| v.clamp(lo, hi.max(lo));
+        let mk = |offset: f64, pre: f64, ov: f64, con: f64, end_play: f64| -> Timing {
+            let offset = offset.max(0.0).min(dur);
+            let pre = clamp(pre, 1.0, (dur - offset).max(1.0));
+            let ov = clamp(ov, 0.0, (dur - offset).max(1.0));
+            let con = clamp(con, pre.min(dur - offset), (dur - offset).max(pre));
+            let cutoff = clamp_cutoff(f, offset, (dur - end_play).max(0.0), con + 40.0);
+            Timing {
+                offset: offset.round() as u32,
+                consonant: con.round() as u32,
+                cutoff,
+                preutterance: pre.round() as u32,
+                overlap: ov.round() as u32,
+            }
+        };
+        let push = |specs: &mut Vec<EntrySpec>,
+                        used: &mut HashSet<String>,
+                        name: &str,
+                        timing: Timing,
+                        role: TimingRole| {
+            let alias = format_alias_value(
+                &normalize_alias(name, "sample"),
+                &rc.opts.suffix,
+            );
+            if alias.is_empty() || !used.insert(alias.clone()) {
+                return;
+            }
+            specs.push(EntrySpec {
+                wav_index: ctx.wav_index,
+                alias,
+                timing,
+                priority: 0,
+                role,
+            });
+        };
+        let unit_onset = |s: f64, e: f64| -> f64 {
+            local_voiced_onset_ms(f, s, e)
+                .or_else(|| local_flux_onset_ms(f, s, e))
+                .map(|v| v.clamp(s, e))
+                .unwrap_or((s + 20.0).min(e))
+        };
+        // Timing for a full pinyin syllable `tok` inside `(s, e)`, playing
+        // up to `play_end`.
+        let syll_timing = |tok: &str, s: f64, e: f64, play_end: f64| -> Timing {
+            let on = unit_onset(s, e);
+            let init = otogen_chinese::pinyin_initial(tok).unwrap_or("");
+            let vowel_only = !otogen_chinese::own_initial(tok);
+            let pre_raw = if vowel_only {
+                0.0
+            } else if matches!(init, "p" | "t" | "k" | "q" | "c" | "ch") {
+                16.0 + ((on - s) * 0.25).clamp(0.0, 30.0)
+            } else {
+                60.0 + ((on - s) * 0.25).clamp(0.0, 60.0)
+            };
+            let offset = (on - pre_raw).max(s - 10.0).max(0.0);
+            let pre = clamp(on - offset, 1.0, 140.0);
+            let con = if vowel_only { 47.0 } else { pre + 42.0 };
+            let end_play = play_end.max(offset + pre).min(dur);
+            mk(offset, pre, pre * 0.4, con, end_play)
+        };
+        // Timing for a VC transition alias ending at the next syllable.
+        let vc_timing = |s_prev: f64, s_next: f64, e_next: f64| -> Timing {
+            let anchor = unit_onset(s_next, e_next).max(s_next);
+            let pre_target = 150.0 + ((anchor - s_next) * 0.2).clamp(0.0, 50.0);
+            let offset = (anchor - pre_target).max(s_prev).max(0.0);
+            let pre = clamp(anchor - offset, 30.0, 220.0);
+            let end_play = (e_next.min(anchor + 320.0) + 10.0).min(dur);
+            mk(offset, pre, pre * 0.53, pre + 40.0, end_play)
+        };
+        match stem {
+            ChineseStem::Chain(tokens) => {
+                let units = segment_mora_audio(f, tokens.len(), p);
+                // Full syllable aliases (first occurrence of each name wins).
+                // `ong` is a final-only pseudo syllable and never gets one.
+                for (k, tok) in tokens.iter().enumerate() {
+                    if tok == "ong" || otogen_chinese::is_borrowed_syllable(tok) {
+                        continue;
+                    }
+                    let (s, e) = units[k];
+                    let play_end = units.get(k + 1).map(|u| u.0).unwrap_or(e);
+                    let t = syll_timing(tok, s, e, play_end);
+                    push(&mut specs, &mut used, tok, t, TimingRole::Base);
+                }
+                // VC transition aliases (deduplicated in order).
+                for vc in otogen_chinese::chain_vc_aliases(&tokens) {
+                    let parts: Vec<&str> = vc.split_whitespace().collect();
+                    if parts.len() != 2 {
+                        continue;
+                    }
+                    // Find the first boundary whose pair produces this alias.
+                    let mut found = None;
+                    for k in 0..tokens.len().saturating_sub(1) {
+                        let fin = otogen_chinese::pinyin_final(&tokens[k]);
+                        let init = otogen_chinese::pinyin_initial(&tokens[k + 1]);
+                        if fin == Some(parts[0]) && init == Some(parts[1]) {
+                            found = Some(k);
+                            break;
+                        }
+                    }
+                    if let Some(k) = found {
+                        let (s_prev, _) = units[k];
+                        let (s_next, e_next) = units[k + 1];
+                        let t = vc_timing(s_prev, s_next, e_next);
+                        push(
+                            &mut specs,
+                            &mut used,
+                            &vc,
+                            t,
+                            TimingRole::SeqTransition,
+                        );
+                    }
+                }
+            }
+            ChineseStem::InOut(tok) => {
+                let units = segment_mora_audio(f, 7, p);
+                let fin = otogen_chinese::pinyin_final(&tok).unwrap_or("a");
+                let lead = if tok == "yu" {
+                    "v"
+                } else if otogen_chinese::own_initial(&tok) {
+                    otogen_chinese::pinyin_initial(&tok).unwrap_or("a")
+                } else {
+                    fin
+                };
+                // For vowel-initial syllables the leading alias is `- <final>`;
+                // `y`/`w` are spelled the same way as plain vowels in this
+                // layout only when the reference bank uses them, so the own
+                // initial check above already distinguishes `yi` (y) from `a`.
+                // `- initial` (or `- final` for vowel-only syllables). The
+                // global `used` set keeps the first file that claims a name,
+                // so `_a_IN_...` owns `- a` and `_ou_IN_...` owns `- ou`.
+                {
+                    let (s, e) = units[0];
+                    let on = unit_onset(s, e);
+                    let offset = (on - 120.0).max(s - 20.0).max(0.0);
+                    let pre = clamp(on - offset, 30.0, 150.0);
+                    let t = mk(offset, pre, pre * 0.4, pre + 80.0, units[1].0 + 40.0);
+                    push(
+                        &mut specs,
+                        &mut used,
+                        &format!("- {}", lead),
+                        t,
+                        TimingRole::SeqOnset,
+                    );
+                }
+                // Colour aliases on units 1..=3 (B/br, H/ap, L, R/sp).
+                let colours: [(&str, usize, f64); 7] = [
+                    ("B", 1, 195.0),
+                    ("H", 2, 195.0),
+                    ("L", 3, 120.0),
+                    ("R", 4, 195.0),
+                    ("br", 1, 195.0),
+                    ("ap", 2, 195.0),
+                    ("sp", 4, 195.0),
+                ];
+                for (suffix, ui, pre_t) in colours {
+                    let (s, e) = units[ui.min(units.len() - 1)];
+                    let on = unit_onset(s, e);
+                    let offset = (on - pre_t * 0.5).max(s).max(0.0);
+                    let pre = clamp((on - offset).max(pre_t * 0.6), 40.0, 240.0);
+                    let con = if suffix == "L" { 280.0 } else { pre + 40.0 };
+                    let end_play = (e + 30.0).min(dur);
+                    let t = mk(offset, pre, pre * 0.64, con, end_play);
+                    push(
+                        &mut specs,
+                        &mut used,
+                        &format!("{} {}", fin, suffix),
+                        t,
+                        TimingRole::Base,
+                    );
+                }
+            }
+            ChineseStem::Release(sylls) => {
+                let units = segment_mora_audio(f, sylls.len(), p);
+                for (k, (tok, followed_r)) in sylls.iter().enumerate() {
+                    let (s, e) = units[k];
+                    if *followed_r {
+                        let init = otogen_chinese::pinyin_initial(tok).unwrap_or("?");
+                        let on = unit_onset(s, e);
+                        let offset = (on - 140.0).max(s - 20.0).max(0.0);
+                        let pre = clamp(on - offset, 40.0, 160.0);
+                        let t = mk(offset, pre, pre * 0.4, pre + 60.0, (e + 30.0).min(dur));
+                        push(
+                            &mut specs,
+                            &mut used,
+                            &format!("- {}", init),
+                            t,
+                            TimingRole::Onset,
+                        );
+                    } else if tok != "ong" && !otogen_chinese::is_borrowed_syllable(tok) {
+                        let play_end = units.get(k + 1).map(|u| u.0).unwrap_or(e);
+                        let t = syll_timing(tok, s, e, play_end);
+                        push(&mut specs, &mut used, tok, t, TimingRole::Base);
+                    }
+                }
+            }
+            ChineseStem::Extras => {
+                let units = segment_mora_audio(f, 4, p);
+                let names: [[&str; 3]; 3] = [
+                    ["br", "BR", "- br"],
+                    ["ap", "AP", "- ap"],
+                    ["sp", "SP", "- sp"],
+                ];
+                for (k, row) in names.iter().enumerate() {
+                    let (s, e) = units[k];
+                    let on = unit_onset(s, e);
+                    let offset = (on - 100.0).max(s - 20.0).max(0.0);
+                    let pre = clamp(on - offset, 20.0, 140.0);
+                    let con = if k == 2 { 100.0 } else { pre + 60.0 };
+                    let end_play = (e + 20.0).min(dur);
+                    let t = mk(offset, pre, pre * 0.4, con, end_play);
+                    for name in row {
+                        push(&mut specs, &mut used, name, t, TimingRole::Base);
+                    }
+                }
+                // `- R` is the final stop release marker (4th measured unit).
+                let (s, e) = units[3];
+                let on = unit_onset(s, e);
+                let offset = (on - 60.0).max(s).max(0.0);
+                let pre = clamp(on - offset, 20.0, 120.0);
+                let t = mk(offset, pre, pre * 0.4, 100.0, (e + 10.0).min(dur));
+                push(&mut specs, &mut used, "- R", t, TimingRole::Base);
+            }
+        }
+    }
+    specs.sort_by(|a, b| {
+        a.wav_index.cmp(&b.wav_index).then_with(|| {
+            a.timing
+                .offset
+                .cmp(&b.timing.offset)
+                .then_with(|| a.alias.to_lowercase().cmp(&b.alias.to_lowercase()))
+                .then_with(|| a.alias.cmp(&b.alias))
+        })
+    });
+    specs
+}
+
 fn render_specs(rc: &RenderCtx, p: &RenderParams) -> Vec<EntrySpec> {
     if rc.kind == OtoType::CvEnglish {
         return render_cv_english_specs(rc, p);
     }
     if rc.kind == OtoType::Arpasing {
         return render_arpasing_specs(rc, p);
+    }
+    if rc.kind == OtoType::ChineseCvvc {
+        return render_chinese_specs(rc, p);
     }
     let opts = rc.opts;
     let mut specs: Vec<EntrySpec> = Vec::new();
@@ -4484,7 +4826,7 @@ fn render_specs(rc: &RenderCtx, p: &RenderParams) -> Vec<EntrySpec> {
         match rc.kind {
             // English ARPAbet banks render through their own spec functions
             // and never reach this Japanese expansion.
-            OtoType::Cv | OtoType::CvEnglish | OtoType::Arpasing => {
+            OtoType::Cv | OtoType::CvEnglish | OtoType::Arpasing | OtoType::ChineseCvvc => {
                 base_aliases.extend(ctx_base_aliases(ctx, &rc.base_scripts));
             }
             OtoType::Vcv => {
@@ -4656,6 +4998,11 @@ fn segmentation_cost(rc: &RenderCtx, p: &RenderParams) -> f64 {
         } else if rc.kind == OtoType::Arpasing {
             match crate::otogen_arpasing::parse_arpasing_stem(&ctx.alias_raw) {
                 Some(t) => t.len(),
+                None => continue,
+            }
+        } else if rc.kind == OtoType::ChineseCvvc {
+            match crate::otogen_chinese::parse_chinese_stem(&ctx.alias_raw) {
+                Some(stem) => stem.unit_count(),
                 None => continue,
             }
         } else {
@@ -4947,7 +5294,8 @@ fn generate_as(opts: &Options, kind: OtoType) -> Result<Summary, String> {
         // C+V English timing is deterministic and independent of the effort
         // level, so it always uses the classic F0 track rather than letting
         // `--effort` change its analysis.
-        let classic_yin = kind == OtoType::CvEnglish || opts.effort.passes() == 1;
+        let classic_yin =
+            kind == OtoType::CvEnglish || kind == OtoType::ChineseCvvc || opts.effort.passes() == 1;
         let results: Vec<(usize, Result<AudioFeatures, String>)> = indices
             .par_iter()
             .map(|&i| (i, analyze_features(&wavs[i].path, classic_yin)))
@@ -5052,7 +5400,11 @@ fn generate_as(opts: &Options, kind: OtoType) -> Result<Summary, String> {
     // Low effort never scans the Singers folder or any other voicebank.
     // C+V English timing is deterministic (phoneme-category anchors), so it
     // never scans the corpus either.
-    let priors = if opts.effort.uses_learning() && opts.use_corpus && !kind.is_arpabet() {
+    let priors = if opts.effort.uses_learning()
+        && opts.use_corpus
+        && !kind.is_arpabet()
+        && !kind.is_chinese()
+    {
         otogen_learn::load_priors(root, opts.corpus_dir.as_deref())
     } else {
         CorpusPriors::default()
@@ -5065,7 +5417,10 @@ fn generate_as(opts: &Options, kind: OtoType) -> Result<Summary, String> {
     let mut base_quality: Option<f64> = None;
     for (idx, (p, _name)) in pass_params.iter().enumerate() {
         let specs = render_specs(&rc, p);
-        if opts.effort == Effort::Low || kind == OtoType::CvEnglish {
+        if opts.effort == Effort::Low
+            || kind == OtoType::CvEnglish
+            || kind == OtoType::ChineseCvvc
+        {
             selected_specs = Some(specs);
             selected_pass = 1;
             break;
@@ -5099,7 +5454,10 @@ fn generate_as(opts: &Options, kind: OtoType) -> Result<Summary, String> {
             ));
         }
     };
-    let quality = if opts.effort == Effort::Low || kind == OtoType::CvEnglish {
+    let quality = if opts.effort == Effort::Low
+        || kind == OtoType::CvEnglish
+        || kind == OtoType::ChineseCvvc
+    {
         None
     } else {
         Some(best_score)
@@ -5108,6 +5466,8 @@ fn generate_as(opts: &Options, kind: OtoType) -> Result<Summary, String> {
         "deterministic C+V English timing (phoneme-category anchors)".to_string()
     } else if kind == OtoType::Arpasing {
         "measured Arpasing anchors (audio-only; corpus learning off)".to_string()
+    } else if kind == OtoType::ChineseCvvc {
+        "deterministic Chinese CVVC timing (pinyin syllable plan)".to_string()
     } else if !opts.effort.uses_learning() {
         "classic base timing (low effort; corpus learning off)".to_string()
     } else if !opts.use_corpus {
@@ -5231,6 +5591,8 @@ fn generate_as(opts: &Options, kind: OtoType) -> Result<Summary, String> {
         oto_type: kind,
         naming: if kind.is_arpabet() {
             "ARPAbet"
+        } else if kind.is_chinese() {
+            "Pinyin"
         } else {
             naming_label(naming, roma_script)
         },
@@ -5241,9 +5603,9 @@ fn generate_as(opts: &Options, kind: OtoType) -> Result<Summary, String> {
         effort: opts.effort,
         encoding: final_encoding.label(),
         encoding_source: final_source,
-        // C+V English timing is deterministic: one pass regardless of the
-        // effort level.
-        passes: if kind == OtoType::CvEnglish {
+        // C+V English and Chinese CVVC timing is deterministic: one pass
+        // regardless of the effort level.
+        passes: if kind == OtoType::CvEnglish || kind == OtoType::ChineseCvvc {
             1
         } else {
             opts.effort.passes()
@@ -5272,25 +5634,19 @@ fn generate_as(opts: &Options, kind: OtoType) -> Result<Summary, String> {
 }
 
 fn prompt_oto_type(detected: OtoType, reason: &str) -> Result<OtoType, String> {
-    println!();
-    println!("=== moresampler-rs otogen: automatic oto.ini generation ===");
     println!("Auto-detected bank type: {} ({})", detected.label(), reason);
-    println!("Choose the oto.ini type to render:");
-    println!("  1) CV    - one alias per sample / per mora (e.g. ka, a)");
-    println!("  2) VCV   - CV aliases + VCV aliases (e.g. - ka, a ka, i ka, ...)");
-    println!("  3) CVVC  - CVVC aliases (e.g. ka, k a, a, - k, a -, ...)");
-    println!("  4) C+V   - C+V English / ARPAbet aliases (e.g. - b, b, b -, aa, ar)");
-    println!("  5) Arpasing - word-based ARPAbet English (e.g. - aa, aa iy, k ch, aa -)");
+    println!("  1) CV  2) VCV  3) CVVC  4) C+V English  5) Arpasing  6) Chinese CVVC");
     let default_num = match detected {
         OtoType::Cv => "1",
         OtoType::Vcv => "2",
         OtoType::Cvvc | OtoType::VcvCvvc => "3",
         OtoType::CvEnglish => "4",
         OtoType::Arpasing => "5",
+        OtoType::ChineseCvvc => "6",
     };
     loop {
         print!(
-            "Select 1/2/3/4/5 [{} = {}]: ",
+            "Select 1/2/3/4/5/6 [{} = {}]: ",
             default_num,
             detected.label()
         );
@@ -5302,7 +5658,7 @@ fn prompt_oto_type(detected: OtoType, reason: &str) -> Result<OtoType, String> {
         if n == 0 {
             println!();
             return Err(
-                "no choice entered; oto.ini was not changed (run again and select 1-5, or pass --type cv|vcv|cvvc|c+v|arpasing or --yes)"
+                "no choice entered; oto.ini was not changed (run again and select 1-6, or pass --type cv|vcv|cvvc|c+v|arpasing|chinese or --yes)"
                     .to_string(),
             );
         }
@@ -5315,7 +5671,7 @@ fn prompt_oto_type(detected: OtoType, reason: &str) -> Result<OtoType, String> {
             other => match parse_type_choice(other) {
                 Ok(k) => return Ok(k),
                 Err(_) => println!(
-                    "Invalid choice '{}'. Please enter 1 (CV), 2 (VCV), 3 (CVVC), 4 (C+V English) or 5 (Arpasing).",
+                    "Invalid choice '{}'. Please enter 1 (CV), 2 (VCV), 3 (CVVC), 4 (C+V English), 5 (Arpasing) or 6 (Chinese CVVC).",
                     other
                 ),
             },
@@ -5329,10 +5685,10 @@ fn resolve_kind(opts: &Options) -> Result<OtoType, String> {
     }
     if opts.yes {
         // `--yes` uses CV with auto naming, but a confidently detected
-        // English ARPAbet bank must not be rendered with Japanese CV
-        // aliases.
+        // English ARPAbet or Chinese CVVC bank must not be rendered with
+        // Japanese CV aliases.
         let (detected, _) = detect_bank_type(opts);
-        if detected.is_arpabet() {
+        if detected.is_arpabet() || detected.is_chinese() {
             return Ok(detected);
         }
         return Ok(OtoType::Cv);
@@ -5369,13 +5725,8 @@ fn naming_label(naming: Naming, roma_script: Script) -> &'static str {
 }
 
 fn prompt_naming(default: Naming) -> Result<Naming, String> {
-    println!();
     println!("Choose how generated aliases are named:");
-    println!("  1) Romaji        - ka, shi, ... (ti = てぃ, di = でぃ, ...)");
-    println!("  2) Hiragana      - か, し, ...");
-    println!("  3) Katakana      - カ, シ, ...");
-    println!("  4) RMJ+HRNG      - Romaji + Hiragana: both names for every sound (ka, か)");
-    println!("  5) RMJ_HRNG+KTNK - Romaji + Hiragana + Katakana: all three names (ka, か, カ)");
+    println!("  1) Romaji  2) Hiragana  3) Katakana  4) Romaji+Hiragana  5) Romaji+Hiragana+Katakana");
     let default_num = match default {
         Naming::Hiragana => "2",
         Naming::Katakana => "3",
@@ -5441,15 +5792,8 @@ fn resolve_naming_prompt(opts: &mut Options) -> Result<(), String> {
 }
 
 fn prompt_encoding(auto: TextEncoding, auto_reason: &str) -> Result<EncodingMode, String> {
-    println!();
-    println!("Choose the oto.ini output encoding:");
-    println!("  1) UTF-8      - universal, recommended for OpenUtau and most banks");
-    println!("  2) Shift_JIS  - classic UTAU / CP932");
-    println!(
-        "  3) Auto       - follow existing oto.ini, character.yaml or filenames (now: {} - {})",
-        auto.label(),
-        auto_reason
-    );
+    println!("Choose the oto.ini output encoding (now: {} - {}):", auto.label(), auto_reason);
+    println!("  1) UTF-8  2) Shift_JIS  3) Auto");
     loop {
         print!("Select 1/2/3 [3 = Auto]: ");
         let _ = std::io::stdout().flush();
@@ -5525,12 +5869,8 @@ fn prompt_custom_passes() -> Result<usize, String> {
 }
 
 fn prompt_effort() -> Result<Effort, String> {
-    println!();
     println!("Choose otogen effort level:");
-    println!("  1) Low      - 1 render pass; classic deterministic timing (no corpus learning)");
-    println!("  2) Default  - 3 render passes; audio refinement + read-only corpus priors");
-    println!("  3) High     - 7 render passes; wider search + alignment polish");
-    println!("  4) Custom   - choose your own number of render passes (1-64)");
+    println!("  1) Low  2) Default  3) High  4) Custom (1-64 passes)");
     loop {
         print!("Select 1/2/3/4 [2 = Default]: ");
         let _ = std::io::stdout().flush();
@@ -5648,7 +5988,7 @@ fn write_report(path: &Path, s: &Summary) -> Result<(), String> {
     j.push_str("],\n");
     j.push_str(&format!(
         "  \"effort\": {},\n  \"passes\": {},\n  \"selected_pass\": {},\n",
-        if s.oto_type == OtoType::CvEnglish {
+        if s.oto_type == OtoType::CvEnglish || s.oto_type == OtoType::ChineseCvvc {
             "\"n/a\"".to_string()
         } else {
             format!("\"{}\"", s.effort.label())
@@ -5718,12 +6058,13 @@ fn print_summary(s: &Summary) {
         s.index_entries,
         s.skipped.len()
     );
-    if s.oto_type == OtoType::CvEnglish {
+    if s.oto_type == OtoType::CvEnglish || s.oto_type == OtoType::ChineseCvvc {
         // A single deterministic pass: effort and corpus learning do not
         // apply, so the classic effort/quality/learning lines would only
         // mislead.
         println!(
-            "  timing: deterministic C+V English anchors (single pass; effort and corpus learning are not used)"
+            "  timing: deterministic {} anchors (single pass; effort and corpus learning are not used)",
+            s.oto_type.label()
         );
     } else {
         println!(
@@ -5732,13 +6073,6 @@ fn print_summary(s: &Summary) {
             s.passes,
             s.selected_pass
         );
-        if let (Some(q), Some(b)) = (s.quality, s.base_quality) {
-            println!(
-                "  quality cost: {:.2} (base pass {:.2}, lower is better)",
-                q, b
-            );
-        }
-        println!("  learning: {}", s.learning);
     }
     if let Some(b) = &s.backup {
         println!("  backup: {}", b.display());
@@ -5762,10 +6096,12 @@ fn gui_text(s: &Summary) -> String {
         s.entries,
         s.skipped.len()
     );
-    if s.oto_type == OtoType::CvEnglish {
+    if s.oto_type == OtoType::CvEnglish || s.oto_type == OtoType::ChineseCvvc {
         t.push_str(&format!(
-            "\nEncoding: {} ({})\nTiming: deterministic C+V English anchors (single pass)",
-            s.encoding, s.encoding_source
+            "\nEncoding: {} ({})\nTiming: deterministic {} anchors (single pass)",
+            s.encoding,
+            s.encoding_source,
+            s.oto_type.label()
         ));
     } else {
         t.push_str(&format!(
@@ -5814,7 +6150,7 @@ pub fn run_cli(args: &[OsString], drag_drop: bool) -> ExitCode {
             // single-pass deterministic (no effort question); Arpasing and
             // Japanese banks keep the classic order: naming, encoding,
             // effort.
-            if !kind.is_arpabet() {
+            if !kind.is_arpabet() && !kind.is_chinese() {
                 if let Err(e) = resolve_naming_prompt(&mut opts) {
                     return prompt_failure(e, show_gui);
                 }
@@ -5822,12 +6158,11 @@ pub fn run_cli(args: &[OsString], drag_drop: bool) -> ExitCode {
             if let Err(e) = resolve_encoding_prompt(&mut opts) {
                 return prompt_failure(e, show_gui);
             }
-            if kind != OtoType::CvEnglish {
+            if kind != OtoType::CvEnglish && kind != OtoType::ChineseCvvc {
                 if let Err(e) = resolve_effort_prompt(&mut opts) {
                     return prompt_failure(e, show_gui);
                 }
             }
-            println!("moresampler-rs otogen: rendering {} oto.ini...", kind.label());
             match generate_as(&opts, kind) {
                 Ok(s) => {
                     print_summary(&s);

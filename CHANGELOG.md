@@ -1,5 +1,48 @@
 # Changelog
 
+## v1.8.0 - January 2027 (Chinese CVVC, quiet-bank boost, leaner otogen output)
+
+### New features
+
+- **Chinese CVVC (pinyin) otogen** - auto-detected and selectable as prompt
+  choice `6` or `--type chinese` (aliases `chinese-cvvc`, `cvvc-chinese`,
+  `cn-cvvc`, `cvvc-cn`, `cn`, `zh`, `zh-cvvc`, `pinyin`, `6`). `_`-joined
+  pinyin syllable chains (`_ba_pa_ma_fa_da_ta_na_la.wav`), vowel-colour
+  files (`_a_IN_a_OUT_a_L_R.wav`), consonant release files
+  (`_pa_R_ta_R_ka_R_qi_R.wav`) and the extras file (`_br_ap_sp.wav`) render
+  the presamp-style Chinese CVVC layout: full syllable aliases (`ba`, `pa`,
+  `ma`), deduplicated VC transitions (`a p`, `an t`, ...), colour aliases
+  (`- a`, `a B`, `a H`, `a L`, `a R`, `a br`, `a ap`, `a sp`), release
+  aliases (`- p`, `- t`, ...) and extras (`br`, `BR`, `ap`, `AP`, `sp`,
+  `SP`, `- R`, `- br`, `- ap`, `- sp`). Syllables listed in the pinyin
+  borrow table (`bai`, `pan`, `yun`, ...) get no standalone alias, matching
+  presamp `[REPLACE]`; alias names are globally unique (first recording
+  wins). Timing is deterministic single-pass from measured voiced onsets
+  and consonant releases (no corpus learning), so the naming and effort
+  prompts are skipped. `--yes` keeps an auto-detected Chinese CVVC bank.
+- **Quiet voicebank analysis boost** - recordings whose peak amplitude is
+  below 5% of full scale are analyzed after an in-memory gain boost (up to
+  64x, target peak 0.5) so RMS thresholds, YIN voicing and spectral flux
+  behave like normal-level material. The WAV file itself is never touched;
+  the boosted samples exist only for the analysis call.
+- **Leaner otogen console output** - interactive prompts show one compact
+  option line instead of multi-line descriptions, the `rendering ...` line is
+  dropped, and the summary no longer prints the `quality cost` and
+  `learning` lines (both remain in `--report` JSON and the drag-and-drop
+  dialog).
+
+### Tests & compatibility
+
+- **92 unit tests** (up from 88): Chinese stem parser, pinyin parts/borrow
+  table, VC alias builder and bank scoring.
+- **New probe `chinese_e2e.py`**: Chinese alias set, auto-detect and `--yes`,
+  prompt choice 6, skipped naming/effort prompts, deterministic output
+  across effort/corpus settings, non-detection on Japanese/C+V banks, and
+  the quiet-bank boost.
+- Classic `--effort low` / `--passes 1` identity is unchanged (SHA prefix
+  `373ed44d738de340`); the thread-identity probe still matches v1.4; all 7
+  probes pass.
+
 ## v1.7.6 - December 2026 (MIT-compatible dependencies, VCV fixes)
 
 ### Dependencies (MIT/Apache-2.0 only)

@@ -321,6 +321,19 @@ call it from the command line:
       is never scanned for Arpasing); the effort level selects the number of
       refinement passes (1 / 3 / 7 by default, `custom` 1-64) and the summary
       reports `aliases: ARPAbet` plus the Arpasing effort line.
+  - **Chinese CVVC (pinyin)**: `_`-joined pinyin syllable chains
+    (`_ba_pa_ma_fa_da_ta_na_la.wav`), vowel-colour files
+    (`_a_IN_a_OUT_a_L_R.wav`), consonant release files
+    (`_pa_R_ta_R_ka_R_qi_R.wav`) and `_br_ap_sp.wav` are recognized and
+    rendered as full syllables (`ba`, `pa`), VC transitions (`a p`,
+    `an t`), colour aliases (`- a`, `a B`, `a H`, `a L`, `a R`, `a br`,
+    `a ap`, `a sp`), release aliases (`- p`, `- t`) and extras (`br`,
+    `BR`, `ap`, `AP`, `sp`, `SP`, `- R`, `- br`, `- ap`, `- sp`). Borrowed
+    syllables (`bai`, `pan`, `yun`, ...) get no standalone alias and alias
+    names are globally unique. Timing is deterministic single-pass from the
+    measured voiced onsets and consonant releases (no corpus learning), so
+    only the encoding is asked interactively; `--yes` keeps an auto-detected
+    Chinese CVVC bank.
   - **Continuous multi-mora recordings**: `-`, `_` and `/` are treated as mora
     separators, e.g. `ka-ki-ku-ke-ko-ka-N-ka.wav`, `a_a_i_a_u.wav`,
     `ka/ki/ku.wav`, or `index.csv` aliases like `ta/ti/tu`. Each token must be
@@ -696,7 +709,7 @@ comments:
 ```powershell
 # Rust (requires Rust MSVC; tested with Rust 1.100.1)
 cd rust-resampler
-cargo test            # 88 unit tests (parser, FFT, flags, OLA, .rsr cache, wavtool, otogen, effort/learner, CP932 codec, kana sequences, mora/naming tables, extended rows, breath aliases, C+V English stems/alias plans/detection, Arpasing streams/detection/render/numbering, spectral-flux onset, ...)
+cargo test            # 92 unit tests (parser, FFT, flags, OLA, .rsr cache, wavtool, otogen, effort/learner, CP932 codec, kana sequences, mora/naming tables, extended rows, breath aliases, C+V English stems/alias plans/detection, Arpasing streams/detection/render/numbering, spectral-flux onset, ...)
 cargo build --release # target\release\moresampler-rs.exe
 .\target\release\moresampler-rs.exe --selftest
 # End-to-end probes (Python 3 + the release exe; or --exe PATH)
@@ -729,13 +742,14 @@ included, and there is no C source or CMake build here.
 | `src/otogen.rs` | Native Rust otogen: CV/VCV/CVVC + C+V English + Arpasing, naming, encoding and effort prompts, recursive WAV scan, `index.csv` parsing, timing analysis (RMS envelope, YIN, spectral-flux onset curve), effort levels (`low`/`default`/`high`/`custom`), multi-pass rendering and scoring, C+V deterministic single-pass timing, Arpasing measured unit segmentation (greedy + dynamic-programming refined passes), output encoding (UTF-8/Shift_JIS/auto), `--dry-run` preview, `--report` JSON summary, backup, drag-and-drop message box |
 | `src/otogen_english.rs` | C+V English (ARPAbet) stems: recording-shape parser (`C-V-C` takes, `_sil_` splits, vowels, r-colored vowels, diphthongs, blends, breath extras), phonemizer alias plans (`- C`/`C`/`C -`, `_C`, `- V`/`V`/`V -`, `V-` tails, `V C` + compact `ar`/`aen` families) and strong/weak bank detection score |
 | `src/otogen_arpasing.rs` | Arpasing (word-based ARPAbet English): ARPAbet token vocabulary, `_`-joined phoneme stream parser (vocal-fry and C+V disambiguation), bank detection score |
+| `src/otogen_chinese.rs` | Chinese CVVC (pinyin): syllable/initial/final tables, borrow map, stem parser, VC alias builder and bank detection score |
 | `src/otogen_learn.rs` | Read-only OpenUtau `Singers` corpus learner: recursive `oto.ini` reader (UTF-8/UTF-16/CP932), alias classification, per-bank medians, dedupe, aggregate timing priors |
 | `src/otogen_mora.rs` | 260-entry Japanese mora table and helpers: hiragana/katakana/romaji/Kunrei conversion, extended glide rows, VCV/CVVC token parsing, separator and pure-kana mora sequence splitting |
 | `src/cp932.rs` | Shift_JIS / Windows-31J (CP932) codec: strict encode/decode via `encoding_rs` plus the U+3094 (ゔ, 0x82F5) extension |
 | `src/audio.rs` | WAV/AIFF reading and writing, cubic interpolation, sinc resampling |
 | `src/dsp.rs` | YIN F0 analysis (classic + improved cleanup) with periodicity clarity, parallel frame loop (`MORESAMPLER_THREADS`, bit-identical at any thread count), `.rsr` cache reader/writer (atomic save), time mapping, TD-PSOLA with per-segment polarity lock and sub-sample pitch marks, formant/gender warp, confidence-gated gain/normalisation |
 | `src/effects.rs` | FFT/STFT on `rustfft` plans, biquads, flag effects (`Mt`, `Mo`, `Mr`, `ME`, `Mm`, `Mb`, `MC`, `Md`, `b`, `A`, `Ms`, `MG`, `MD`, `B`, `H`), OLA growl/distortion |
-| `tests/probes/` | End-to-end probes (`classic_identity.py`, `wavtool_e2e.py`, `cv_english_e2e.py`, `arpasing_e2e.py`, `otogen_e2e.py`, `rsr_cache_probe.py`) and `run_probes.py` |
+| `tests/probes/` | End-to-end probes (`classic_identity.py`, `wavtool_e2e.py`, `cv_english_e2e.py`, `arpasing_e2e.py`, `chinese_e2e.py`, `otogen_e2e.py`, `rsr_cache_probe.py`) and `run_probes.py` |
 
 ## Comparison results
 

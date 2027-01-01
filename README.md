@@ -73,6 +73,19 @@ guaranteed to match Moresampler 0.8.4 exactly.
   `a -`) with per-mora timing. Dedicated VCV recordings (`_ka.wav`,
   `-ka.wav`, `a ka.wav`, `a k a`, `_か.wav`, ...) are normalized to the selected VCV
   style instead of being expanded.
+- **Chinese CVVC (pinyin) otogen**: Pinyin-syllable CVVC banks are
+  auto-detected (three or more long `_`-joined pinyin chains such as
+  `_ba_pa_ma_fa_da_ta_na_la.wav`, vowel-colour files
+  `_a_IN_a_OUT_a_L_R.wav`, release files `_pa_R_ta_R_ka_R_qi_R.wav`, extras
+  `_br_ap_sp.wav`) and can be selected with menu choice `6` or
+  `--type chinese` (also `cn`, `zh`, `pinyin`, `cvvc-chinese`). Recordings
+  render the presamp-style Chinese CVVC aliases: full syllables (`ba`, `pa`,
+  ...), VC transitions (`a p`, `an t`, ...), colour aliases (`- a`, `a B`,
+  `a H`, `a L`, `a R`, `a br`, `a ap`, `a sp`), release aliases (`- p`,
+  `- t`, ...) and extras (`br`, `BR`, `ap`, `AP`, `sp`, `SP`, `- R`,
+  `- br`, `- ap`, `- sp`). Borrowed syllables (`bai`, `pan`, `yun`, ...) get
+  no standalone alias; alias names are globally unique. Timing is
+  deterministic single-pass, so the naming and effort prompts are skipped.
 - **C+V English (ARPAbet) otogen**: voicebanks in the compact C+V English
   format (Veria/Biggity_Boy style, used by the OpenUtau "EN C+V"
   phonemizer) are auto-detected from their recording shapes — consonant
@@ -139,7 +152,7 @@ python rust-resampler\tests\probes\run_probes.py
 ```
 
 The probes cover the classic low-effort identity hash, the resampler DSP path
-and `.rsr` cache, otogen end-to-end (CV/VCV/CVVC/C+V English/Arpasing), the
+and `.rsr` cache, otogen end-to-end (CV/VCV/CVVC/C+V English/Arpasing/Chinese CVVC), the
 native wavtool, and the English ARPAbet workflows; they need only Python 3
 and the built executable.
 
@@ -223,7 +236,8 @@ Choose the oto.ini type to render:
   3) CVVC  - CVVC aliases (e.g. ka, k a, a, - k, a -, ...)
   4) C+V   - C+V English / ARPAbet aliases (e.g. - b, b, b -, aa, ar)
   5) Arpasing - word-based ARPAbet English (e.g. - aa, aa iy, k ch, aa -)
-Select 1/2/3/4/5 [3 = CVVC]:
+  6) Chinese - Chinese CVVC (pinyin chains: ba, pa; a p, an t; - a)
+Select 1/2/3/4/5/6 [3 = CVVC]:
 
 Choose how generated aliases are named:
   1) Romaji        - ka, shi, ... (ti = てぃ, di = でぃ, ...)
@@ -247,16 +261,16 @@ Choose otogen effort level:
 Select 1/2/3/4 [2 = Default]:
 ```
 
-Enter `1`/`cv`, `2`/`vcv`, `3`/`cvvc`, `4`/`c+v`, `5`/`arpasing`, or press
+Enter `1`/`cv`, `2`/`vcv`, `3`/`cvvc`, `4`/`c+v`, `5`/`arpasing`, `6`/`chinese`, or press
 Enter to accept the detected type; then enter `1`..`5` (or `rmj+hrng`,
 `rmj_hrng+ktnk`, `koon`, ...) or press Enter to accept the detected naming;
 then choose the encoding (`1`/`2`/`3`, Enter = Auto) and the effort
 (`1`..`4`, Enter = Default; `custom` then asks for the pass count, Enter =
-5). C+V English banks use ARPAbet aliases with deterministic single-pass
-timing, so the naming and effort questions are skipped and only the encoding
-is asked. Arpasing banks use ARPAbet aliases too, skip the naming question,
-but still ask for the effort level (1/3/7 passes refine the measured unit
-boundaries; corpus learning stays off). `q` at any prompt cancels with exit
+5). C+V English and Chinese CVVC banks use deterministic single-pass timing
+(ARPAbet / Pinyin aliases), so the naming and effort questions are skipped and
+only the encoding is asked. Arpasing banks skip the naming question but still
+ask for the effort level (1/3/7 passes refine the measured unit boundaries;
+corpus learning stays off). `q` at any prompt cancels with exit
 code 0 without changing `oto.ini`; closing stdin (EOF) cancels with an error
 and also leaves `oto.ini` unchanged. Pass `--type cv|vcv|cvvc|c+v|arpasing`
 (or `--vcv` / `--cvvc`) to skip the type question, `--format ...` /
@@ -301,9 +315,10 @@ moresampler-rs.exe --selftest
 | `rust-resampler/src/otogen.rs` | Native Rust otogen: CV/VCV/CVVC + C+V English + Arpasing, naming, encoding and effort prompts, bank-type/script auto-detection, continuous multi-mora rendering, recursive WAV scan, `index.csv`, timing analysis (RMS/YIN/spectral-flux), output encoding, backup, drag-and-drop message box |
 | `rust-resampler/src/otogen_english.rs` | C+V English (ARPAbet) stem parser, phonemizer alias plans and strong/weak bank detection score |
 | `rust-resampler/src/otogen_arpasing.rs` | Arpasing (word-based ARPAbet English) token vocabulary, `_`-joined stream parser and bank detection score |
+| `rust-resampler/src/otogen_chinese.rs` | Chinese CVVC (pinyin) syllable/initial/final tables, borrow map, stem parser and bank detection score |
 | `rust-resampler/src/otogen_mora.rs` | 260-entry Japanese mora table (incl. extended glide rows): kana/romaji conversion, CVVC/VCV token parsing, and `-`/`_`/`/` + pure-kana mora-sequence parsing |
 | `rust-resampler/src/cp932.rs` | Shift_JIS / Windows-31J (CP932) codec for `oto.ini` encode/decode (`encoding_rs`, strict semantics, U+3094 extension) |
-| `rust-resampler/tests/probes/` | End-to-end probes (`classic_identity.py`, wavtool, C+V English, Arpasing, otogen, `.rsr` cache) and `run_probes.py` |
+| `rust-resampler/tests/probes/` | End-to-end probes (`classic_identity.py`, wavtool, C+V English, Arpasing, Chinese CVVC, otogen, `.rsr` cache) and `run_probes.py` |
 | `rust-resampler/README.md` | Full English documentation |
 | `rust-resampler/moreconfig.txt` | Sample configuration file (all lines commented = defaults) |
 
@@ -343,7 +358,7 @@ release.
   beats snapped to RMS dips (refined Arpasing passes use dynamic-programming
   boundary placement). Bank type/script auto-detection is heuristic and only
   a prompt suggestion; the user must still confirm CV / VCV / CVVC / C+V
-  English / Arpasing before `oto.ini` is written (or pass `--yes` / `--type`).
+  English / Arpasing / Chinese CVVC before `oto.ini` is written (or pass `--yes` / `--type`).
 
 ## License
 

@@ -73,7 +73,7 @@ checksum = "803ec87c9cfb29b9d2633f20cba1f488db3fd53f2158b1024cbefb47ba05d413"
 
 [[package]]
 name = "moresampler-rs"
-version = "1.7.6"
+version = "1.8.0"
 dependencies = [
  "encoding_rs",
  "lexopt",

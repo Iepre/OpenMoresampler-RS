@@ -18,12 +18,12 @@ All commands run inside `rust-resampler/`:
 
 - Build release binary: `cargo build --release`
   → `rust-resampler/target/release/moresampler-rs.exe`
-- Run all tests: `cargo test` (88 tests)
+- Run all tests: `cargo test` (92 tests)
 - Run end-to-end probes: `python tests/probes/run_probes.py`
 - DSP self-test: `cargo run --release -- --selftest`
 - Print version: `cargo run --release -- --version`
 - Otogen on a voicebank: `cargo run --release -- --otogen <voicebank_dir>`
-  (add `--type cv|vcv|cvvc|c+v|arpasing`, `--encoding utf-8|shift_jis|auto`,
+  (add `--type cv|vcv|cvvc|c+v|arpasing|chinese`, `--encoding utf-8|shift_jis|auto`,
   `--effort low|default|high|custom=N`, `--passes N`, `--yes` as needed;
   C+V English is auto-detected, always ARPAbet + deterministic single pass,
   skips the naming/effort prompts and never scans the corpus; Arpasing is
@@ -48,9 +48,10 @@ All commands run inside `rust-resampler/`:
 | `rust-resampler/src/otogen_mora.rs` | 260-entry Japanese mora table: kana/romaji conversion, extended rows, mora sequence splitting |
 | `rust-resampler/src/otogen_english.rs` | C+V English (ARPAbet) stem parser, alias plans, strong/weak bank detection score |
 | `rust-resampler/src/otogen_arpasing.rs` | Arpasing (word-based ARPAbet English) token vocabulary, `_`-joined stream parser, bank detection score |
+| `rust-resampler/src/otogen_chinese.rs` | Chinese CVVC (pinyin) syllable/initial/final tables, borrow map, stem parser, VC alias builder, bank detection score |
 | `rust-resampler/src/otogen_learn.rs` | Read-only timing priors from the OpenUtau Singers corpus |
 | `rust-resampler/src/cp932.rs` | Shift_JIS / Windows-31J (CP932) codec (`encoding_rs`, strict semantics, U+3094 extension) |
-| `rust-resampler/tests/probes/` | End-to-end probes (classic identity, wavtool, C+V English, Arpasing, otogen, `.rsr` cache) |
+| `rust-resampler/tests/probes/` | End-to-end probes (classic identity, wavtool, C+V English, Arpasing, Chinese CVVC, otogen, `.rsr` cache) |
 | `rust-resampler/tools/compare.py` | A/B comparison helper for rendered samples |
 
 ## Conventions
@@ -75,6 +76,9 @@ All commands run inside `rust-resampler/`:
   OpenUtau `Singers` folder (or any corpus root); it only reads `oto.ini`
   files. C+V English never scans the corpus and ignores effort levels (one
   deterministic pass), and its duplicate aliases are dropped, never renamed.
+  Chinese CVVC never scans the corpus either; its alias plan (full pinyin
+  syllables, deduplicated `final initial` VC aliases, colour/release/extras
+  aliases, borrowed syllables skipped) is deterministic single-pass.
   Arpasing never scans the corpus either; its alias plan (`- p1`, `p_i p_j`,
   `pN -` with OREMO-style numeric suffixes for duplicates) is identical at
   every effort level, while effort controls how many measured-boundary
